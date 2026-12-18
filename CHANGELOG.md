@@ -1,3 +1,17 @@
+# [1.11.0](https://github.com/harbrdata/mac-toolbar-claude-meter/compare/1.10.4...1.11.0) (2026-12-18)
+
+
+### Bug Fixes
+
+* address review findings on multi-account support ([6850f87](https://github.com/harbrdata/mac-toolbar-claude-meter/commit/6850f87d7337c4f769829f290d510c019f92dcce))
+* clear the old token expiry when a new token's lifetime is unknown ([94ecfae](https://github.com/harbrdata/mac-toolbar-claude-meter/commit/94ecfaeb02a8c36d64970af44deaeb26895d06c7))
+* read the Keychain off the main thread and tidy account edge cases ([ecdb82f](https://github.com/harbrdata/mac-toolbar-claude-meter/commit/ecdb82fdc1320df834ea9a03061c40edb243981c))
+
+
+### Features
+
+* add Fable dial and alert, and support multiple Claude accounts ([978b033](https://github.com/harbrdata/mac-toolbar-claude-meter/commit/978b033fb74544ba349017bf52b25b7600f6cc21))
+
 ## [1.10.4](https://github.com/harbrdata/mac-toolbar-claude-meter/compare/1.10.3...1.10.4) (2026-09-18)
 
 
