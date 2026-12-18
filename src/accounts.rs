@@ -83,15 +83,23 @@ pub struct AccountId {
 impl AccountId {
     pub fn new(config_dir: Option<String>) -> Self {
         let service = keychain::service_name(config_dir.as_deref());
-        let label = account_email(config_dir.as_deref()).unwrap_or_else(|| match &config_dir {
-            Some(dir) => display_path(dir),
-            None => "Default".to_string(),
-        });
-        Self {
+        let mut id = Self {
             config_dir,
             service,
-            label,
-        }
+            label: String::new(),
+        };
+        id.refresh_label();
+        id
+    }
+
+    /// Re-read the account email, e.g. after a `claude login` into a folder that was
+    /// added before it had a login. Falls back to the folder path.
+    pub fn refresh_label(&mut self) {
+        self.label =
+            account_email(self.config_dir.as_deref()).unwrap_or_else(|| match &self.config_dir {
+                Some(dir) => display_path(dir),
+                None => "Default".to_string(),
+            });
     }
 
     /// Where the config lives, for the Accounts submenu.
@@ -163,5 +171,26 @@ mod tests {
         assert_eq!(a.label, "/nonexistent/.claude-x");
         let d = AccountId::new(None);
         assert_eq!(d.service, "Claude Code-credentials");
+    }
+
+    #[test]
+    fn test_refresh_label_picks_up_email_written_after_creation() {
+        let dir = std::env::temp_dir().join(format!("claude-meter-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join(".claude.json");
+        let _ = std::fs::remove_file(&cfg);
+        let dir_str = dir.display().to_string();
+
+        let mut a = AccountId::new(Some(dir_str.clone()));
+        assert_eq!(a.label, display_path(&dir_str));
+
+        std::fs::write(
+            &cfg,
+            r#"{"oauthAccount":{"emailAddress":"late@example.com"}}"#,
+        )
+        .unwrap();
+        a.refresh_label();
+        assert_eq!(a.label, "late@example.com");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

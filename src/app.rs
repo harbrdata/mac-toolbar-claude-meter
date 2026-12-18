@@ -225,6 +225,8 @@ struct Account {
     has_credentials: bool,
     /// Whether the most recent fetch failed.
     errored: bool,
+    /// Whether a fetch has been attempted for this account yet.
+    attempted: bool,
     rate_limit_resume: Option<Instant>,
     rate_limit_backoff: u32,
     cached_token: Option<String>,
@@ -245,6 +247,7 @@ impl Account {
             last_credits: None,
             has_credentials: true,
             errored: false,
+            attempted: false,
             rate_limit_resume: None,
             rate_limit_backoff: 0,
             cached_token: None,
@@ -293,7 +296,13 @@ impl Account {
                 secondary: None,
             });
         }
+        // When Fable is the only limit the primary dial already is the Fable one.
+        let primary_is_fable = self
+            .last_primary
+            .as_ref()
+            .is_some_and(|w| w.key == api::FABLE_KEY);
         if prefs.show_fable
+            && !primary_is_fable
             && let Some(w) = self.last_windows.iter().find(|w| w.key == api::FABLE_KEY)
         {
             specs.push(gauge::GaugeSpec {
@@ -330,17 +339,46 @@ impl Account {
             .collect()
     }
 
-    /// One-line usage summary for the status-item tooltip.
-    fn summary(&self) -> String {
-        if self.last_windows.is_empty() {
-            return if self.errored { "error" } else { "loading" }.to_string();
+    /// Whether a fetch cycle of `scope` should include this account.
+    fn is_due(&self, scope: FetchScope, now: Instant) -> bool {
+        if self.is_rate_limited(now) {
+            return false;
         }
-        self.last_windows
+        match scope {
+            FetchScope::Due => true,
+            FetchScope::Catchup => !self.attempted || self.rate_limit_resume.is_some(),
+        }
+    }
+
+    /// One-line usage summary for the status-item tooltip. The menu bar keeps showing
+    /// last known usage when a fetch fails or is rate limited, so say so here.
+    fn summary(&self, now: Instant) -> String {
+        if self.last_windows.is_empty() {
+            return if !self.has_credentials {
+                "no login"
+            } else if self.is_rate_limited(now) {
+                "rate limited"
+            } else if self.errored {
+                "error"
+            } else {
+                "loading"
+            }
+            .to_string();
+        }
+        let usage = self
+            .last_windows
             .iter()
             .filter(|w| w.label == "5h" || w.label == "7d" || w.key == api::FABLE_KEY)
             .map(|w| format!("{} {}%", w.label, (w.utilization * 100.0) as i32))
             .collect::<Vec<_>>()
-            .join(" \u{b7} ")
+            .join(" \u{b7} ");
+        if self.is_rate_limited(now) {
+            format!("{usage} (rate limited, may be stale)")
+        } else if self.errored {
+            format!("{usage} (last fetch failed, may be stale)")
+        } else {
+            usage
+        }
     }
 }
 
@@ -373,6 +411,12 @@ fn build_accounts(extra_dirs: &[String], mut existing: Vec<Account>) -> Vec<Acco
         .collect()
 }
 
+/// Whether account names are needed to tell sections, alerts and log lines apart:
+/// only when more than one account is actually shown.
+fn shows_account_names(accounts: &[Account]) -> bool {
+    visible_accounts(accounts).len() > 1
+}
+
 /// Prefix for account-specific log lines, only needed once there's a choice.
 fn account_tag(multiple: bool, label: &str) -> String {
     if multiple {
@@ -392,7 +436,6 @@ struct FetchJob {
 
 /// What a background fetch produced for one account.
 enum FetchOutcome {
-    NoCredentials,
     NoToken,
     Fetched {
         /// A freshly obtained token and its lifetime, to cache.
@@ -404,10 +447,7 @@ enum FetchOutcome {
 /// Runs on the background thread: get a token (refreshing if needed) and fetch usage.
 fn run_fetch_job(job: FetchJob) -> FetchOutcome {
     let (token, new_token) = if job.token_expired {
-        let Some(creds) = job.credentials else {
-            return FetchOutcome::NoCredentials;
-        };
-        match api::get_access_token(&creds) {
+        match job.credentials.as_ref().and_then(api::get_access_token) {
             Some(r) => (
                 Some(r.access_token.clone()),
                 Some((r.access_token, r.expires_in_secs)),
@@ -431,9 +471,10 @@ fn run_fetch_job(job: FetchJob) -> FetchOutcome {
 enum FetchScope {
     /// Every account not currently paused by a rate limit.
     Due,
-    /// Only accounts whose rate-limit pause has just ended, so the resume timer doesn't
-    /// pull the others forward off their normal schedule.
-    ResumedOnly,
+    /// Only accounts whose rate-limit pause has ended or that have never been fetched
+    /// (just added), so the resume timer and adding an account don't pull the others
+    /// forward off their normal schedule.
+    Catchup,
 }
 
 /// How long to pause an account after its `attempt`th consecutive 429: the server's
@@ -454,6 +495,9 @@ fn rate_limit_pause(retry_after: u64, attempt: u32) -> u64 {
 pub struct AppIvars {
     state: RefCell<AppState>,
     fetch_in_progress: Cell<bool>,
+    /// A catch-up fetch was asked for while another fetch was running; run it when
+    /// that one finishes.
+    catchup_pending: Cell<bool>,
 }
 
 pub struct AppState {
@@ -722,7 +766,7 @@ define_class!(
             state.push_log(format!("{} Rate-limit pause expired, resuming", timestamp()));
             state.rate_limit_timer = None;
             drop(state);
-            self.fetch_and_update(FetchScope::ResumedOnly);
+            self.fetch_and_update(FetchScope::Catchup);
         }
 
         #[unsafe(method(rateLimitCountdown:))]
@@ -772,6 +816,7 @@ impl AppDelegate {
                 show_fable: prefs.show_fable,
             }),
             fetch_in_progress: Cell::new(false),
+            catchup_pending: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -915,7 +960,7 @@ impl AppDelegate {
             state.alert_threshold_credits,
             state.alert_threshold_fable,
         );
-        let multiple = state.accounts.len() > 1;
+        let multiple = shows_account_names(&state.accounts);
 
         let mut logs: Vec<String> = Vec::new();
         let mut to_notify: Vec<(String, String)> = Vec::new();
@@ -1074,16 +1119,20 @@ impl AppDelegate {
         if panel.runModal() != 1 {
             return;
         }
-        let Some(dir) = panel
-            .URL()
-            .and_then(|u| u.path())
-            .and_then(|p| accounts::normalize_dir(&p.to_string()))
-        else {
+        // Claude Code hashes the NFC form of the path; NSURL can hand back decomposed
+        // (NFD) characters, which would hash to a different Keychain entry.
+        let Some(dir) = panel.URL().and_then(|u| u.path()).and_then(|p| {
+            accounts::normalize_dir(&p.precomposedStringWithCanonicalMapping().to_string())
+        }) else {
             return;
         };
 
         let mut state = self.ivars().state.borrow_mut();
-        if accounts::is_default_dir(&dir) {
+        // `~/.claude` is the default account, unless someone ran Claude Code with
+        // CLAUDE_CONFIG_DIR set to it explicitly: that stores a separate, hashed login.
+        if accounts::is_default_dir(&dir)
+            && keychain::read_credentials(&keychain::service_name(Some(&dir))).is_none()
+        {
             state.push_log(format!(
                 "{} {} is the default config folder, already shown",
                 timestamp(),
@@ -1110,9 +1159,14 @@ impl AppDelegate {
                 id.label,
                 id.location(),
                 if found {
-                    ""
+                    String::new()
                 } else {
-                    " \u{2014} no login found yet, run `claude login` with this CLAUDE_CONFIG_DIR"
+                    format!(
+                        " \u{2014} no login found in Keychain entry \"{}\". Run `claude login` \
+                         with CLAUDE_CONFIG_DIR set to exactly this path (no trailing slash, \
+                         no symlinks).",
+                        id.service
+                    )
                 }
             ));
         }
@@ -1121,7 +1175,7 @@ impl AppDelegate {
         save_preferences(&prefs);
         self.refresh_icon_for_state();
         self.rebuild_menu();
-        self.fetch_and_update(FetchScope::Due);
+        self.fetch_and_update(FetchScope::Catchup);
     }
 
     /// Stop tracking the extra config dir at `index` (an index into the extra dirs, not
@@ -1164,14 +1218,15 @@ impl AppDelegate {
         let state = self.ivars().state.borrow();
         let groups = state.dial_groups();
         let visible = visible_accounts(&state.accounts);
+        let now = Instant::now();
         let tooltip = if visible.len() > 1 {
             visible
                 .iter()
-                .map(|a| format!("{} \u{2014} {}", a.id.label, a.summary()))
+                .map(|a| format!("{} \u{2014} {}", a.id.label, a.summary(now)))
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
-            visible.first().map(|a| a.summary()).unwrap_or_default()
+            visible.first().map(|a| a.summary(now)).unwrap_or_default()
         };
         drop(state);
 
@@ -1201,6 +1256,12 @@ impl AppDelegate {
     /// thread, accounts in turn; results come back to the main thread together.
     fn fetch_and_update(&self, scope: FetchScope) {
         if self.ivars().fetch_in_progress.get() {
+            // A regular poll can wait for the next tick, but a catch-up (an account
+            // just added, or a rate-limit pause just ended) shouldn't wait a full
+            // interval.
+            if scope == FetchScope::Catchup {
+                self.ivars().catchup_pending.set(true);
+            }
             return;
         }
 
@@ -1208,29 +1269,30 @@ impl AppDelegate {
         let mut state = self.ivars().state.borrow_mut();
         let mut logs: Vec<String> = Vec::new();
         let mut jobs: Vec<FetchJob> = Vec::new();
-        let multiple = state.accounts.len() > 1;
+        let multiple = shows_account_names(&state.accounts);
 
         for acct in state.accounts.iter_mut() {
-            let due = match scope {
-                FetchScope::Due => !acct.is_rate_limited(now),
-                FetchScope::ResumedOnly => {
-                    acct.rate_limit_resume.is_some() && !acct.is_rate_limited(now)
-                }
-            };
-            if !due {
+            if !acct.is_due(scope, now) {
                 continue;
             }
             acct.rate_limit_resume = None;
-            let tag = account_tag(multiple, &acct.id.label);
+            acct.attempted = true;
 
             // Always read the keychain so we detect account switches / re-logins
             // before the in-memory token's derived expiry elapses.
             let credentials = keychain::read_credentials(&acct.id.service);
+            let had_credentials = acct.has_credentials;
             acct.has_credentials = credentials.is_some();
 
             let fingerprint = credentials.as_ref().map(creds_fingerprint);
             let keychain_changed = fingerprint.is_some()
                 && acct.cached_creds_fingerprint.as_ref() != fingerprint.as_ref();
+            if keychain_changed {
+                // A new login may be a different account, or the first one in a
+                // folder added before it had a login.
+                acct.id.refresh_label();
+            }
+            let tag = account_tag(multiple, &acct.id.label);
             if keychain_changed {
                 logs.push(format!(
                     "{} {}Keychain credentials changed, invalidating token cache",
@@ -1253,6 +1315,21 @@ impl AppDelegate {
                 acct.cached_token_expires = None;
             }
 
+            // Nothing to fetch with. Log only when the login disappears, not on every
+            // poll: a logged-out default account stays hidden and would spam the log.
+            if token_expired && credentials.is_none() {
+                acct.errored = true;
+                if had_credentials {
+                    logs.push(format!(
+                        "{} [ERROR] {}No credentials found in Keychain entry \"{}\"",
+                        timestamp(),
+                        tag,
+                        acct.id.service
+                    ));
+                }
+                continue;
+            }
+
             jobs.push(FetchJob {
                 service: acct.id.service.clone(),
                 credentials,
@@ -1265,6 +1342,10 @@ impl AppDelegate {
             for line in logs {
                 state.push_log(line);
             }
+            drop(state);
+            // Credential state may have changed which accounts are shown.
+            self.refresh_icon_for_state();
+            self.rebuild_menu();
             return;
         }
         state.push_log(format!("{} Fetching usage data...", timestamp()));
@@ -1296,7 +1377,7 @@ impl AppDelegate {
         let mut state = self.ivars().state.borrow_mut();
         let now = Instant::now();
         let mut logs: Vec<String> = Vec::new();
-        let multiple = state.accounts.len() > 1;
+        let multiple = shows_account_names(&state.accounts);
 
         for (service, outcome) in results {
             // The account may have been removed while the fetch was in flight.
@@ -1306,16 +1387,6 @@ impl AppDelegate {
             let tag = account_tag(multiple, &acct.id.label);
 
             let result = match outcome {
-                FetchOutcome::NoCredentials => {
-                    acct.has_credentials = false;
-                    acct.errored = true;
-                    logs.push(format!(
-                        "{} [ERROR] {}No credentials found",
-                        timestamp(),
-                        tag
-                    ));
-                    continue;
-                }
                 FetchOutcome::NoToken => {
                     acct.errored = true;
                     logs.push(format!("{} [ERROR] {}No access token", timestamp(), tag));
@@ -1393,6 +1464,10 @@ impl AppDelegate {
         self.refresh_icon_for_state();
         self.check_and_fire_alert();
         self.rebuild_menu();
+
+        if self.ivars().catchup_pending.replace(false) {
+            self.fetch_and_update(FetchScope::Catchup);
+        }
     }
 
     /// Point the resume timer at the earliest per-account rate-limit expiry, and keep
@@ -2262,6 +2337,65 @@ mod tests {
         );
         assert!(accounts[2].alert_fired, "state carried over");
         assert!(!accounts[1].alert_fired);
+    }
+
+    #[test]
+    fn test_gauge_specs_fable_not_drawn_twice_when_primary_is_fable() {
+        let mut a = account(None);
+        a.last_windows = vec![fable(0.4)];
+        a.last_primary = Some(fable(0.4));
+        assert_eq!(a.gauge_specs(ALL_DIALS), vec![spec(0.4, None)]);
+    }
+
+    #[test]
+    fn test_is_due_by_scope() {
+        let now = Instant::now();
+        let mut a = account(None);
+        assert!(a.is_due(FetchScope::Due, now));
+        assert!(a.is_due(FetchScope::Catchup, now), "never fetched");
+
+        a.attempted = true;
+        assert!(a.is_due(FetchScope::Due, now));
+        assert!(!a.is_due(FetchScope::Catchup, now), "fetched, not paused");
+
+        a.rate_limit_resume = Some(now + std::time::Duration::from_secs(60));
+        assert!(!a.is_due(FetchScope::Due, now));
+        assert!(!a.is_due(FetchScope::Catchup, now));
+
+        a.rate_limit_resume = Some(now - std::time::Duration::from_secs(1));
+        assert!(a.is_due(FetchScope::Catchup, now), "pause ended");
+    }
+
+    #[test]
+    fn test_summary_flags_stale_data() {
+        let now = Instant::now();
+        let mut a = with_usage(account(None), vec![window("5h", 0.2), window("7d", 0.5)]);
+        assert_eq!(a.summary(now), "5h 20% \u{b7} 7d 50%");
+        a.errored = true;
+        assert!(
+            a.summary(now)
+                .ends_with("(last fetch failed, may be stale)")
+        );
+        a.rate_limit_resume = Some(now + std::time::Duration::from_secs(60));
+        assert!(a.summary(now).ends_with("(rate limited, may be stale)"));
+
+        let mut empty = account(None);
+        assert_eq!(empty.summary(now), "loading");
+        empty.has_credentials = false;
+        assert_eq!(empty.summary(now), "no login");
+    }
+
+    #[test]
+    fn test_shows_account_names_counts_only_visible_accounts() {
+        assert!(!shows_account_names(&[account(None)]));
+
+        let mut default = account(None);
+        default.has_credentials = false;
+        let hidden_default = vec![default, account(Some("/x/.claude-work"))];
+        assert!(!shows_account_names(&hidden_default));
+
+        let both = vec![account(None), account(Some("/x/.claude-work"))];
+        assert!(shows_account_names(&both));
     }
 
     #[test]
