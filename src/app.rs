@@ -12,6 +12,7 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::*;
 
+use crate::accounts::{self, AccountId};
 use crate::api::{self, Credits, FetchResult, UsageWindow};
 use crate::gauge;
 use crate::keychain;
@@ -84,8 +85,10 @@ const ALERT_THRESHOLD_DEFAULT: f64 = 0.95;
 const ALERT_THRESHOLD_OPTIONS: &[u64] = &[75, 80, 85, 90, 95, 100];
 const ALERT_THRESHOLD_7D_DEFAULT: f64 = 0.80;
 const ALERT_THRESHOLD_CREDITS_DEFAULT: f64 = 0.80;
+const ALERT_THRESHOLD_FABLE_DEFAULT: f64 = 0.80;
 const SHOW_BOTH_WINDOWS_DEFAULT: bool = false;
 const SHOW_CREDITS_DEFAULT: bool = false;
+const SHOW_FABLE_DEFAULT: bool = false;
 
 /// Persistable user preferences, backed by `NSUserDefaults`.
 struct Preferences {
@@ -93,9 +96,13 @@ struct Preferences {
     alert_threshold: f64,
     alert_threshold_7d: f64,
     alert_threshold_credits: f64,
+    alert_threshold_fable: f64,
     polling_enabled: bool,
     show_both_windows: bool,
     show_credits: bool,
+    show_fable: bool,
+    /// Config dirs beyond the default `~/.claude`, in the order they were added.
+    extra_config_dirs: Vec<String>,
 }
 
 /// Outcome of comparing a window's utilization against its alert threshold.
@@ -141,6 +148,7 @@ fn primary_is_seven_day(primary: &Option<UsageWindow>) -> bool {
 enum AlertSlot {
     FiveHour,
     SevenDay,
+    Fable,
 }
 
 /// Pair each window that needs an alert check with the slot that governs it.
@@ -148,7 +156,8 @@ enum AlertSlot {
 /// Normally that is the primary window on the 5h slot plus the 7d window on the 7d slot.
 /// When the API omits the 5h window the primary falls back to the first window, which may
 /// itself be the 7d one — that window must then be governed by the 7d threshold, and must
-/// not also be checked a second time via the 7d slot.
+/// not also be checked a second time via the 7d slot. The Fable weekly limit, when the
+/// API reports one, is checked on its own slot.
 fn alert_checks(
     primary: &Option<UsageWindow>,
     windows: &[UsageWindow],
@@ -157,6 +166,8 @@ fn alert_checks(
     if let Some(p) = primary.clone() {
         let slot = if p.label == "7d" {
             AlertSlot::SevenDay
+        } else if p.key == api::FABLE_KEY {
+            AlertSlot::Fable
         } else {
             AlertSlot::FiveHour
         };
@@ -165,6 +176,10 @@ fn alert_checks(
     let seven_day_covered = checks.iter().any(|(_, s)| *s == AlertSlot::SevenDay);
     if !seven_day_covered && let Some(w) = find_window(windows, "7d") {
         checks.push((w, AlertSlot::SevenDay));
+    }
+    let fable_covered = checks.iter().any(|(_, s)| *s == AlertSlot::Fable);
+    if !fable_covered && let Some(w) = windows.iter().find(|w| w.key == api::FABLE_KEY) {
+        checks.push((w.clone(), AlertSlot::Fable));
     }
     checks
 }
@@ -183,12 +198,254 @@ fn credits_alert_body(credits: &Credits) -> String {
     )
 }
 
-/// Which icon variant `refresh_icon` should draw.
+/// Which icon variant `refresh_icon` should draw. Per-account error and rate-limit
+/// states are drawn within `Normal`; `Paused` is polling switched off altogether.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IconMode {
     Normal,
     Paused,
-    Error,
+}
+
+/// Which dials to draw for each account, from the menu toggles.
+#[derive(Debug, Clone, Copy)]
+struct DialPrefs {
+    show_both_windows: bool,
+    show_fable: bool,
+    show_credits: bool,
+}
+
+/// One Claude Code login and everything the app tracks for it.
+struct Account {
+    id: AccountId,
+    last_windows: Vec<UsageWindow>,
+    last_primary: Option<UsageWindow>,
+    last_credits: Option<Credits>,
+    /// Whether the last Keychain read found a login. Starts true so a fresh account
+    /// isn't hidden before it has been checked.
+    has_credentials: bool,
+    /// Whether the most recent fetch failed.
+    errored: bool,
+    rate_limit_resume: Option<Instant>,
+    rate_limit_backoff: u32,
+    cached_token: Option<String>,
+    cached_token_expires: Option<Instant>,
+    cached_creds_fingerprint: Option<String>,
+    alert_fired: bool,
+    alert_fired_7d: bool,
+    alert_fired_credits: bool,
+    alert_fired_fable: bool,
+}
+
+impl Account {
+    fn new(id: AccountId) -> Self {
+        Self {
+            id,
+            last_windows: Vec::new(),
+            last_primary: None,
+            last_credits: None,
+            has_credentials: true,
+            errored: false,
+            rate_limit_resume: None,
+            rate_limit_backoff: 0,
+            cached_token: None,
+            cached_token_expires: None,
+            cached_creds_fingerprint: None,
+            alert_fired: false,
+            alert_fired_7d: false,
+            alert_fired_credits: false,
+            alert_fired_fable: false,
+        }
+    }
+
+    fn is_rate_limited(&self, now: Instant) -> bool {
+        self.rate_limit_resume.is_some_and(|r| now < r)
+    }
+
+    /// Gauges for this account, left to right: the primary window (with a muted 7d
+    /// underlay when the 7d gauge isn't shown separately), then 7d, Fable and credits.
+    fn gauge_specs(&self, prefs: DialPrefs) -> Vec<gauge::GaugeSpec> {
+        let primary = self
+            .last_primary
+            .as_ref()
+            .map(|w| w.utilization)
+            .unwrap_or(0.0);
+        // Suppress the 7d value when the primary window already is the 7d one, so it
+        // can't be rendered twice.
+        let seven_d = if primary_is_seven_day(&self.last_primary) {
+            None
+        } else {
+            find_window(&self.last_windows, "7d").map(|w| w.utilization)
+        };
+        let mut specs = vec![gauge::GaugeSpec {
+            primary,
+            // 7d renders either as its own gauge or as a muted underlay, never both.
+            secondary: if prefs.show_both_windows {
+                None
+            } else {
+                seven_d
+            },
+        }];
+        if prefs.show_both_windows
+            && let Some(s) = seven_d
+        {
+            specs.push(gauge::GaugeSpec {
+                primary: s,
+                secondary: None,
+            });
+        }
+        if prefs.show_fable
+            && let Some(w) = self.last_windows.iter().find(|w| w.key == api::FABLE_KEY)
+        {
+            specs.push(gauge::GaugeSpec {
+                primary: w.utilization,
+                secondary: None,
+            });
+        }
+        if prefs.show_credits
+            && let Some(ref c) = self.last_credits
+            && c.enabled
+        {
+            specs.push(gauge::GaugeSpec {
+                primary: c.utilization,
+                secondary: None,
+            });
+        }
+        specs
+    }
+
+    /// The dials to draw for this account. Stale data beats a status dial: an account
+    /// that errors or is rate limited keeps showing its last known usage.
+    fn dials(&self, prefs: DialPrefs, now: Instant) -> Vec<gauge::Dial> {
+        if self.last_windows.is_empty() {
+            if self.is_rate_limited(now) {
+                return vec![gauge::Dial::Paused];
+            }
+            if self.errored {
+                return vec![gauge::Dial::Error];
+            }
+        }
+        self.gauge_specs(prefs)
+            .into_iter()
+            .map(gauge::Dial::Gauge)
+            .collect()
+    }
+
+    /// One-line usage summary for the status-item tooltip.
+    fn summary(&self) -> String {
+        if self.last_windows.is_empty() {
+            return if self.errored { "error" } else { "loading" }.to_string();
+        }
+        self.last_windows
+            .iter()
+            .filter(|w| w.label == "5h" || w.label == "7d" || w.key == api::FABLE_KEY)
+            .map(|w| format!("{} {}%", w.label, (w.utilization * 100.0) as i32))
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ")
+    }
+}
+
+/// Accounts to show: all of them, except that the default account is dropped when it
+/// has no login and other accounts are configured — someone who only uses custom config
+/// dirs shouldn't carry a permanent error dial.
+fn visible_accounts(accounts: &[Account]) -> Vec<&Account> {
+    let multiple = accounts.len() > 1;
+    accounts
+        .iter()
+        .filter(|a| !(multiple && a.id.config_dir.is_none() && !a.has_credentials))
+        .collect()
+}
+
+/// Build the account list for a set of extra config dirs, carrying over the state of
+/// any account that already exists so a list change doesn't drop data or caches.
+fn build_accounts(extra_dirs: &[String], mut existing: Vec<Account>) -> Vec<Account> {
+    std::iter::once(None)
+        .chain(extra_dirs.iter().cloned().map(Some))
+        .map(|dir| {
+            match existing
+                .iter()
+                .position(|a| a.id.config_dir == dir)
+                .map(|i| existing.remove(i))
+            {
+                Some(a) => a,
+                None => Account::new(AccountId::new(dir)),
+            }
+        })
+        .collect()
+}
+
+/// Prefix for account-specific log lines, only needed once there's a choice.
+fn account_tag(multiple: bool, label: &str) -> String {
+    if multiple {
+        format!("[{label}] ")
+    } else {
+        String::new()
+    }
+}
+
+/// Work for one account in a fetch cycle, gathered on the main thread.
+struct FetchJob {
+    service: String,
+    credentials: Option<serde_json::Value>,
+    cached_token: Option<String>,
+    token_expired: bool,
+}
+
+/// What a background fetch produced for one account.
+enum FetchOutcome {
+    NoCredentials,
+    NoToken,
+    Fetched {
+        /// A freshly obtained token and its lifetime, to cache.
+        new_token: Option<(String, Option<u64>)>,
+        result: FetchResult,
+    },
+}
+
+/// Runs on the background thread: get a token (refreshing if needed) and fetch usage.
+fn run_fetch_job(job: FetchJob) -> FetchOutcome {
+    let (token, new_token) = if job.token_expired {
+        let Some(creds) = job.credentials else {
+            return FetchOutcome::NoCredentials;
+        };
+        match api::get_access_token(&creds) {
+            Some(r) => (
+                Some(r.access_token.clone()),
+                Some((r.access_token, r.expires_in_secs)),
+            ),
+            None => (None, None),
+        }
+    } else {
+        (job.cached_token, None)
+    };
+    let Some(token) = token else {
+        return FetchOutcome::NoToken;
+    };
+    FetchOutcome::Fetched {
+        new_token,
+        result: api::fetch_usage(&token),
+    }
+}
+
+/// Which accounts a fetch cycle covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchScope {
+    /// Every account not currently paused by a rate limit.
+    Due,
+    /// Only accounts whose rate-limit pause has just ended, so the resume timer doesn't
+    /// pull the others forward off their normal schedule.
+    ResumedOnly,
+}
+
+/// How long to pause an account after its `attempt`th consecutive 429: the server's
+/// retry-after when given, otherwise exponential backoff; capped either way.
+fn rate_limit_pause(retry_after: u64, attempt: u32) -> u64 {
+    if retry_after > 0 {
+        retry_after.min(RATE_LIMIT_PAUSE_MAX)
+    } else {
+        RATE_LIMIT_PAUSE_DEFAULT
+            .saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1)))
+            .min(RATE_LIMIT_PAUSE_MAX)
+    }
 }
 
 /// Ivars wrapper: `fetch_in_progress` is a `Cell<bool>` so it can be checked/set
@@ -206,27 +463,21 @@ pub struct AppState {
     poll_interval: f64,
     poll_timer: Option<Retained<NSTimer>>,
     polling_enabled: bool,
-    last_windows: Vec<UsageWindow>,
-    last_primary: Option<UsageWindow>,
-    last_credits: Option<Credits>,
-    rate_limited: bool,
-    rate_limit_resume: Option<Instant>,
-    rate_limit_backoff: u32,
+    /// The default account first, then extra config dirs in the order added.
+    accounts: Vec<Account>,
+    /// Fires when the earliest per-account rate-limit pause ends.
     rate_limit_timer: Option<Retained<NSTimer>>,
+    /// Redraws the menu's rate-limit countdowns while any account is paused.
     rate_limit_countdown_timer: Option<Retained<NSTimer>>,
-    cached_token: Option<String>,
-    cached_token_expires: Option<std::time::Instant>,
-    cached_creds_fingerprint: Option<String>,
     log_buffer: Vec<String>,
     log_write_count: u32,
     alert_threshold: f64,
-    alert_fired: bool,
     alert_threshold_7d: f64,
-    alert_fired_7d: bool,
     alert_threshold_credits: f64,
-    alert_fired_credits: bool,
+    alert_threshold_fable: f64,
     show_both_windows: bool,
     show_credits: bool,
+    show_fable: bool,
 }
 
 impl AppState {
@@ -237,54 +488,38 @@ impl AppState {
             alert_threshold: self.alert_threshold,
             alert_threshold_7d: self.alert_threshold_7d,
             alert_threshold_credits: self.alert_threshold_credits,
+            alert_threshold_fable: self.alert_threshold_fable,
             polling_enabled: self.polling_enabled,
             show_both_windows: self.show_both_windows,
+            show_credits: self.show_credits,
+            show_fable: self.show_fable,
+            extra_config_dirs: self.extra_config_dirs(),
+        }
+    }
+
+    fn dial_prefs(&self) -> DialPrefs {
+        DialPrefs {
+            show_both_windows: self.show_both_windows,
+            show_fable: self.show_fable,
             show_credits: self.show_credits,
         }
     }
 
-    /// Gauges to draw in the status bar, left to right: the primary window (with a muted
-    /// 7d underlay when the 7d gauge isn't shown separately), then 7d, then credits.
-    fn gauge_specs(&self) -> Vec<gauge::GaugeSpec> {
-        let primary = self
-            .last_primary
-            .as_ref()
-            .map(|w| w.utilization)
-            .unwrap_or(0.0);
-        // Suppress the 7d value when the primary window already is the 7d one, so it
-        // can't be rendered twice.
-        let seven_d = if primary_is_seven_day(&self.last_primary) {
-            None
-        } else {
-            find_window(&self.last_windows, "7d").map(|w| w.utilization)
-        };
-        let mut specs = vec![gauge::GaugeSpec {
-            primary,
-            // 7d renders either as its own gauge or as a muted underlay, never both.
-            secondary: if self.show_both_windows {
-                None
-            } else {
-                seven_d
-            },
-        }];
-        if self.show_both_windows
-            && let Some(s) = seven_d
-        {
-            specs.push(gauge::GaugeSpec {
-                primary: s,
-                secondary: None,
-            });
-        }
-        if self.show_credits
-            && let Some(ref c) = self.last_credits
-            && c.enabled
-        {
-            specs.push(gauge::GaugeSpec {
-                primary: c.utilization,
-                secondary: None,
-            });
-        }
-        specs
+    fn extra_config_dirs(&self) -> Vec<String> {
+        self.accounts
+            .iter()
+            .filter_map(|a| a.id.config_dir.clone())
+            .collect()
+    }
+
+    /// Dial groups to draw in the status bar, one per visible account.
+    fn dial_groups(&self) -> Vec<Vec<gauge::Dial>> {
+        let prefs = self.dial_prefs();
+        let now = Instant::now();
+        visible_accounts(&self.accounts)
+            .into_iter()
+            .map(|a| a.dials(prefs, now))
+            .collect()
     }
 
     fn push_log(&mut self, msg: String) {
@@ -349,17 +584,17 @@ define_class!(
             }
 
             let state = self.ivars().state.borrow();
-            if !state.polling_enabled || state.rate_limited {
+            if !state.polling_enabled {
                 return;
             }
             drop(state);
-            self.fetch_and_update();
+            self.fetch_and_update(FetchScope::Due);
         }
 
         #[unsafe(method(refresh:))]
         fn refresh(&self, _sender: &AnyObject) {
             self.clear_rate_limit();
-            self.fetch_and_update();
+            self.fetch_and_update(FetchScope::Due);
         }
 
         #[unsafe(method(togglePolling:))]
@@ -437,11 +672,39 @@ define_class!(
         #[unsafe(method(setAlertCredits100:))]
         fn set_alert_credits_100(&self, _sender: &AnyObject) { self.set_alert_threshold_credits(1.01); }
 
+        #[unsafe(method(setAlertFable75:))]
+        fn set_alert_fable_75(&self, _sender: &AnyObject) { self.set_alert_threshold_fable(0.75); }
+        #[unsafe(method(setAlertFable80:))]
+        fn set_alert_fable_80(&self, _sender: &AnyObject) { self.set_alert_threshold_fable(0.80); }
+        #[unsafe(method(setAlertFable85:))]
+        fn set_alert_fable_85(&self, _sender: &AnyObject) { self.set_alert_threshold_fable(0.85); }
+        #[unsafe(method(setAlertFable90:))]
+        fn set_alert_fable_90(&self, _sender: &AnyObject) { self.set_alert_threshold_fable(0.90); }
+        #[unsafe(method(setAlertFable95:))]
+        fn set_alert_fable_95(&self, _sender: &AnyObject) { self.set_alert_threshold_fable(0.95); }
+        #[unsafe(method(setAlertFable100:))]
+        fn set_alert_fable_100(&self, _sender: &AnyObject) { self.set_alert_threshold_fable(1.01); }
+
         #[unsafe(method(toggleShowBoth:))]
         fn toggle_show_both_action(&self, _sender: &AnyObject) { self.toggle_show_both(); }
 
         #[unsafe(method(toggleShowCredits:))]
         fn toggle_show_credits_action(&self, _sender: &AnyObject) { self.toggle_show_credits(); }
+
+        #[unsafe(method(toggleShowFable:))]
+        fn toggle_show_fable_action(&self, _sender: &AnyObject) { self.toggle_show_fable(); }
+
+        #[unsafe(method(addAccount:))]
+        fn add_account_action(&self, _sender: &AnyObject) { self.add_account(); }
+
+        /// The sender's tag is the index into the extra config dirs.
+        #[unsafe(method(removeAccount:))]
+        fn remove_account_action(&self, sender: &AnyObject) {
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            if let Ok(index) = usize::try_from(tag) {
+                self.remove_account(index);
+            }
+        }
 
         #[unsafe(method(toggleLoginItem:))]
         fn toggle_login_item(&self, _sender: &AnyObject) {
@@ -457,15 +720,16 @@ define_class!(
         fn rate_limit_resume(&self, _timer: &NSTimer) {
             let mut state = self.ivars().state.borrow_mut();
             state.push_log(format!("{} Rate-limit pause expired, resuming", timestamp()));
+            state.rate_limit_timer = None;
             drop(state);
-            self.clear_rate_limit();
-            self.fetch_and_update();
+            self.fetch_and_update(FetchScope::ResumedOnly);
         }
 
         #[unsafe(method(rateLimitCountdown:))]
         fn rate_limit_countdown(&self, _timer: &NSTimer) {
             let state = self.ivars().state.borrow();
-            if state.rate_limited {
+            let now = Instant::now();
+            if state.accounts.iter().any(|a| a.is_rate_limited(now)) {
                 drop(state);
                 self.rebuild_menu();
             }
@@ -494,27 +758,18 @@ impl AppDelegate {
                 poll_interval: prefs.poll_interval,
                 poll_timer: None,
                 polling_enabled: prefs.polling_enabled,
-                last_windows: Vec::new(),
-                last_primary: None,
-                last_credits: None,
-                rate_limited: false,
-                rate_limit_resume: None,
-                rate_limit_backoff: 0,
+                accounts: build_accounts(&prefs.extra_config_dirs, Vec::new()),
                 rate_limit_timer: None,
                 rate_limit_countdown_timer: None,
-                cached_token: None,
-                cached_token_expires: None,
-                cached_creds_fingerprint: None,
                 log_buffer: Vec::new(),
                 log_write_count: 0,
                 alert_threshold: prefs.alert_threshold,
-                alert_fired: false,
                 alert_threshold_7d: prefs.alert_threshold_7d,
-                alert_fired_7d: false,
                 alert_threshold_credits: prefs.alert_threshold_credits,
-                alert_fired_credits: false,
+                alert_threshold_fable: prefs.alert_threshold_fable,
                 show_both_windows: prefs.show_both_windows,
                 show_credits: prefs.show_credits,
+                show_fable: prefs.show_fable,
             }),
             fetch_in_progress: Cell::new(false),
         });
@@ -536,7 +791,8 @@ impl AppDelegate {
             let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
 
             if let Some(button) = status_item.button(mtm) {
-                button.setImage(Some(&gauge::create_gauge_icon(0.0, None, ICON_SIZE)));
+                let groups = self.ivars().state.borrow().dial_groups();
+                button.setImage(Some(&gauge::create_dial_groups_icon(groups, ICON_SIZE)));
                 button.setTitle(&NSString::from_str(""));
             }
 
@@ -598,21 +854,32 @@ impl AppDelegate {
     fn set_alert_threshold(&self, threshold: f64) {
         self.set_threshold(threshold, "5h", |s| {
             s.alert_threshold = threshold;
-            s.alert_fired = false;
+            s.accounts.iter_mut().for_each(|a| a.alert_fired = false);
         });
     }
 
     fn set_alert_threshold_7d(&self, threshold: f64) {
         self.set_threshold(threshold, "7d", |s| {
             s.alert_threshold_7d = threshold;
-            s.alert_fired_7d = false;
+            s.accounts.iter_mut().for_each(|a| a.alert_fired_7d = false);
         });
     }
 
     fn set_alert_threshold_credits(&self, threshold: f64) {
         self.set_threshold(threshold, "Credits", |s| {
             s.alert_threshold_credits = threshold;
-            s.alert_fired_credits = false;
+            s.accounts
+                .iter_mut()
+                .for_each(|a| a.alert_fired_credits = false);
+        });
+    }
+
+    fn set_alert_threshold_fable(&self, threshold: f64) {
+        self.set_threshold(threshold, "Fable", |s| {
+            s.alert_threshold_fable = threshold;
+            s.accounts
+                .iter_mut()
+                .for_each(|a| a.alert_fired_fable = false);
         });
     }
 
@@ -638,65 +905,90 @@ impl AppDelegate {
         self.rebuild_menu();
     }
 
-    /// Check the 5h and 7d windows plus usage credits against their respective alert
-    /// thresholds/fired-flags, firing or resetting each independently.
+    /// For every account, check the 5h, 7d and Fable windows plus usage credits against their
+    /// alert thresholds, firing or resetting each independently.
     fn check_and_fire_alert(&self) {
         let mut state = self.ivars().state.borrow_mut();
-        let checks = alert_checks(&state.last_primary, &state.last_windows);
+        let thresholds = (
+            state.alert_threshold,
+            state.alert_threshold_7d,
+            state.alert_threshold_credits,
+            state.alert_threshold_fable,
+        );
+        let multiple = state.accounts.len() > 1;
 
+        let mut logs: Vec<String> = Vec::new();
         let mut to_notify: Vec<(String, String)> = Vec::new();
-        for (window, slot) in checks {
-            let (threshold, already_fired) = match slot {
-                AlertSlot::FiveHour => (state.alert_threshold, state.alert_fired),
-                AlertSlot::SevenDay => (state.alert_threshold_7d, state.alert_fired_7d),
+        for acct in state.accounts.iter_mut() {
+            // Name the account in alerts only when there's more than one to confuse.
+            let who = if multiple {
+                format!("{}: ", acct.id.label)
+            } else {
+                String::new()
             };
-            match alert_decision(window.utilization, threshold, already_fired) {
-                AlertDecision::Fire => {
-                    match slot {
-                        AlertSlot::FiveHour => state.alert_fired = true,
-                        AlertSlot::SevenDay => state.alert_fired_7d = true,
-                    }
-                    let pct = (window.utilization * 100.0) as u32;
-                    state.push_log(format!(
-                        "{} Alert: {} usage at {}%",
-                        timestamp(),
-                        window.label,
-                        pct
-                    ));
-                    to_notify.push((
-                        window.label.to_string(),
-                        format!("{} window usage is at {}%", window.label, pct),
-                    ));
-                }
-                AlertDecision::Reset => match slot {
-                    AlertSlot::FiveHour => state.alert_fired = false,
-                    AlertSlot::SevenDay => state.alert_fired_7d = false,
-                },
-                AlertDecision::None => {}
-            }
-        }
-
-        // Credits are spend against a monthly cap rather than a usage window, so they
-        // carry their own threshold and are only checked while credits are switched on.
-        match state.last_credits.clone().filter(|c| c.enabled) {
-            Some(credits) => {
-                let threshold = state.alert_threshold_credits;
-                match alert_decision(credits.utilization, threshold, state.alert_fired_credits) {
+            let checks = alert_checks(&acct.last_primary, &acct.last_windows);
+            for (window, slot) in checks {
+                let (threshold, already_fired) = match slot {
+                    AlertSlot::FiveHour => (thresholds.0, acct.alert_fired),
+                    AlertSlot::SevenDay => (thresholds.1, acct.alert_fired_7d),
+                    AlertSlot::Fable => (thresholds.3, acct.alert_fired_fable),
+                };
+                match alert_decision(window.utilization, threshold, already_fired) {
                     AlertDecision::Fire => {
-                        state.alert_fired_credits = true;
-                        let body = credits_alert_body(&credits);
-                        state.push_log(format!("{} Alert: {}", timestamp(), body));
-                        to_notify.push(("Credits".to_string(), body));
+                        match slot {
+                            AlertSlot::FiveHour => acct.alert_fired = true,
+                            AlertSlot::SevenDay => acct.alert_fired_7d = true,
+                            AlertSlot::Fable => acct.alert_fired_fable = true,
+                        }
+                        let pct = (window.utilization * 100.0) as u32;
+                        logs.push(format!(
+                            "{} Alert: {}{} usage at {}%",
+                            timestamp(),
+                            who,
+                            window.label,
+                            pct
+                        ));
+                        to_notify.push((
+                            format!("{}|{}", acct.id.service, window.label),
+                            format!("{}{} window usage is at {}%", who, window.label, pct),
+                        ));
                     }
-                    AlertDecision::Reset => state.alert_fired_credits = false,
+                    AlertDecision::Reset => match slot {
+                        AlertSlot::FiveHour => acct.alert_fired = false,
+                        AlertSlot::SevenDay => acct.alert_fired_7d = false,
+                        AlertSlot::Fable => acct.alert_fired_fable = false,
+                    },
                     AlertDecision::None => {}
                 }
             }
-            // Credits disabled or absent: clear the fired flag so re-enabling at the
-            // same or higher utilization can fire again immediately.
-            None => state.alert_fired_credits = false,
-        }
 
+            // Credits are spend against a monthly cap rather than a usage window, so
+            // they carry their own threshold and are only checked while switched on.
+            match acct.last_credits.clone().filter(|c| c.enabled) {
+                Some(credits) => {
+                    match alert_decision(
+                        credits.utilization,
+                        thresholds.2,
+                        acct.alert_fired_credits,
+                    ) {
+                        AlertDecision::Fire => {
+                            acct.alert_fired_credits = true;
+                            let body = format!("{}{}", who, credits_alert_body(&credits));
+                            logs.push(format!("{} Alert: {}", timestamp(), body));
+                            to_notify.push((format!("{}|Credits", acct.id.service), body));
+                        }
+                        AlertDecision::Reset => acct.alert_fired_credits = false,
+                        AlertDecision::None => {}
+                    }
+                }
+                // Credits disabled or absent: clear the fired flag so re-enabling at the
+                // same or higher utilization can fire again immediately.
+                None => acct.alert_fired_credits = false,
+            }
+        }
+        for line in logs {
+            state.push_log(line);
+        }
         drop(state);
 
         for (id, body) in &to_notify {
@@ -733,6 +1025,13 @@ impl AppDelegate {
         });
     }
 
+    fn toggle_show_fable(&self) {
+        self.toggle_dial("Show Fable", |s| {
+            s.show_fable = !s.show_fable;
+            s.show_fable
+        });
+    }
+
     /// Flip a status-bar dial preference, persist it, and redraw icon and menu.
     fn toggle_dial(&self, log_label: &str, flip: impl FnOnce(&mut AppState) -> bool) {
         let mut state = self.ivars().state.borrow_mut();
@@ -744,38 +1043,149 @@ impl AppDelegate {
             if enabled { "on" } else { "off" }
         ));
         let prefs = state.to_preferences();
-        let paused = !state.polling_enabled || state.rate_limited;
         drop(state);
         save_preferences(&prefs);
-        self.refresh_icon(if paused {
-            IconMode::Paused
-        } else {
-            IconMode::Normal
-        });
+        self.refresh_icon_for_state();
         self.rebuild_menu();
     }
 
-    /// Draw and set the status-item icon for the given mode, keeping the
-    /// fetch-success, pause, and error paths visually consistent — one gauge per
-    /// enabled dial (see `AppState::gauge_specs`), at the same width in every mode.
-    fn refresh_icon(&self, mode: IconMode) {
-        let state = self.ivars().state.borrow();
-        let specs = state.gauge_specs();
-        drop(state);
+    /// Ask for a Claude Code config folder and start tracking its login.
+    fn add_account(&self) {
+        let mtm = self.mtm();
+        let app = NSApplication::sharedApplication(mtm);
+        // A menu-bar-only app isn't frontmost, so the panel would open behind others.
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
 
-        // One rule for all three modes, so the status item never changes width purely
-        // because it is paused or erroring.
-        let width_mult = gauge::row_width_mult(specs.len());
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseDirectories(true);
+        panel.setCanChooseFiles(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setShowsHiddenFiles(true);
+        panel.setTreatsFilePackagesAsDirectories(true);
+        panel.setPrompt(Some(&NSString::from_str("Add Account")));
+        panel.setMessage(Some(&NSString::from_str(
+            "Choose a Claude Code config folder \u{2014} the directory you set as CLAUDE_CONFIG_DIR.",
+        )));
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(&home))));
 
-        let icon = match mode {
-            IconMode::Normal => gauge::create_gauge_row_icon(specs, ICON_SIZE),
-            IconMode::Paused => gauge::create_paused_icon(ICON_SIZE, width_mult),
-            IconMode::Error => gauge::create_error_icon(ICON_SIZE, width_mult),
+        // NSModalResponseOK
+        if panel.runModal() != 1 {
+            return;
+        }
+        let Some(dir) = panel
+            .URL()
+            .and_then(|u| u.path())
+            .and_then(|p| accounts::normalize_dir(&p.to_string()))
+        else {
+            return;
         };
-        self.set_icon(&icon);
+
+        let mut state = self.ivars().state.borrow_mut();
+        if accounts::is_default_dir(&dir) {
+            state.push_log(format!(
+                "{} {} is the default config folder, already shown",
+                timestamp(),
+                accounts::display_path(&dir)
+            ));
+            drop(state);
+            self.rebuild_menu();
+            return;
+        }
+        let mut dirs = state.extra_config_dirs();
+        if dirs.contains(&dir) {
+            drop(state);
+            return;
+        }
+        dirs.push(dir.clone());
+        let existing = std::mem::take(&mut state.accounts);
+        state.accounts = build_accounts(&dirs, existing);
+        let added = state.accounts.last().map(|a| a.id.clone());
+        if let Some(id) = added {
+            let found = keychain::read_credentials(&id.service).is_some();
+            state.push_log(format!(
+                "{} Added account {} ({}){}",
+                timestamp(),
+                id.label,
+                id.location(),
+                if found {
+                    ""
+                } else {
+                    " \u{2014} no login found yet, run `claude login` with this CLAUDE_CONFIG_DIR"
+                }
+            ));
+        }
+        let prefs = state.to_preferences();
+        drop(state);
+        save_preferences(&prefs);
+        self.refresh_icon_for_state();
+        self.rebuild_menu();
+        self.fetch_and_update(FetchScope::Due);
     }
 
-    fn set_icon(&self, icon: &NSImage) {
+    /// Stop tracking the extra config dir at `index` (an index into the extra dirs, not
+    /// the full account list).
+    fn remove_account(&self, index: usize) {
+        let mut state = self.ivars().state.borrow_mut();
+        let mut dirs = state.extra_config_dirs();
+        if index >= dirs.len() {
+            return;
+        }
+        let removed = dirs.remove(index);
+        let existing = std::mem::take(&mut state.accounts);
+        state.accounts = build_accounts(&dirs, existing);
+        state.push_log(format!(
+            "{} Removed account {}",
+            timestamp(),
+            accounts::display_path(&removed)
+        ));
+        let prefs = state.to_preferences();
+        drop(state);
+        save_preferences(&prefs);
+        self.reschedule_rate_limit_timers();
+        self.refresh_icon_for_state();
+        self.rebuild_menu();
+    }
+
+    /// Redraw the icon in whichever mode the polling switch implies.
+    fn refresh_icon_for_state(&self) {
+        let polling = self.ivars().state.borrow().polling_enabled;
+        self.refresh_icon(if polling {
+            IconMode::Normal
+        } else {
+            IconMode::Paused
+        });
+    }
+
+    /// Draw and set the status-item icon: one group of dials per visible account (see
+    /// `Account::dials`), at the same width whether or not polling is paused.
+    fn refresh_icon(&self, mode: IconMode) {
+        let state = self.ivars().state.borrow();
+        let groups = state.dial_groups();
+        let visible = visible_accounts(&state.accounts);
+        let tooltip = if visible.len() > 1 {
+            visible
+                .iter()
+                .map(|a| format!("{} \u{2014} {}", a.id.label, a.summary()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            visible.first().map(|a| a.summary()).unwrap_or_default()
+        };
+        drop(state);
+
+        let icon = match mode {
+            IconMode::Normal => gauge::create_dial_groups_icon(groups, ICON_SIZE),
+            IconMode::Paused => {
+                let counts: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+                gauge::create_paused_icon(ICON_SIZE, gauge::groups_width_mult(&counts))
+            }
+        };
+        self.set_icon(&icon, &tooltip);
+    }
+
+    fn set_icon(&self, icon: &NSImage, tooltip: &str) {
         let state = self.ivars().state.borrow();
         let mtm = state.mtm;
         if let Some(ref si) = state.status_item
@@ -783,244 +1193,271 @@ impl AppDelegate {
         {
             button.setImage(Some(icon));
             button.setTitle(&NSString::from_str(""));
+            button.setToolTip(Some(&NSString::from_str(tooltip)));
         }
     }
 
-    fn fetch_and_update(&self) {
+    /// Fetch usage for every account in `scope`. All network I/O runs on one background
+    /// thread, accounts in turn; results come back to the main thread together.
+    fn fetch_and_update(&self, scope: FetchScope) {
         if self.ivars().fetch_in_progress.get() {
             return;
         }
-        self.ivars().fetch_in_progress.set(true);
 
+        let now = Instant::now();
         let mut state = self.ivars().state.borrow_mut();
-        state.push_log(format!("{} Fetching usage data...", timestamp()));
+        let mut logs: Vec<String> = Vec::new();
+        let mut jobs: Vec<FetchJob> = Vec::new();
+        let multiple = state.accounts.len() > 1;
 
-        // Always read keychain so we detect account switches / re-logins
-        // before the in-memory token's derived expiry elapses.
-        let credentials = keychain::read_credentials();
-
-        let fingerprint = credentials.as_ref().map(creds_fingerprint);
-        let keychain_changed = fingerprint.is_some()
-            && state.cached_creds_fingerprint.as_ref() != fingerprint.as_ref();
-        if keychain_changed {
-            state.push_log(format!(
-                "{} Keychain credentials changed, invalidating token cache",
-                timestamp()
-            ));
-            state.cached_token = None;
-            state.cached_token_expires = None;
-            state.cached_creds_fingerprint = fingerprint.clone();
-        }
-
-        let token_expired = keychain_changed
-            || match state.cached_token_expires {
-                Some(expires) => std::time::Instant::now() >= expires,
-                None => state.cached_token.is_none(),
+        for acct in state.accounts.iter_mut() {
+            let due = match scope {
+                FetchScope::Due => !acct.is_rate_limited(now),
+                FetchScope::ResumedOnly => {
+                    acct.rate_limit_resume.is_some() && !acct.is_rate_limited(now)
+                }
             };
+            if !due {
+                continue;
+            }
+            acct.rate_limit_resume = None;
+            let tag = account_tag(multiple, &acct.id.label);
 
-        let cached_token = state.cached_token.clone();
+            // Always read the keychain so we detect account switches / re-logins
+            // before the in-memory token's derived expiry elapses.
+            let credentials = keychain::read_credentials(&acct.id.service);
+            acct.has_credentials = credentials.is_some();
 
-        if token_expired {
-            state.cached_token = None;
-            state.cached_token_expires = None;
+            let fingerprint = credentials.as_ref().map(creds_fingerprint);
+            let keychain_changed = fingerprint.is_some()
+                && acct.cached_creds_fingerprint.as_ref() != fingerprint.as_ref();
+            if keychain_changed {
+                logs.push(format!(
+                    "{} {}Keychain credentials changed, invalidating token cache",
+                    timestamp(),
+                    tag
+                ));
+                acct.cached_token = None;
+                acct.cached_token_expires = None;
+                acct.cached_creds_fingerprint = fingerprint;
+            }
+
+            let token_expired = keychain_changed
+                || match acct.cached_token_expires {
+                    Some(expires) => now >= expires,
+                    None => acct.cached_token.is_none(),
+                };
+            let cached_token = acct.cached_token.clone();
+            if token_expired {
+                acct.cached_token = None;
+                acct.cached_token_expires = None;
+            }
+
+            jobs.push(FetchJob {
+                service: acct.id.service.clone(),
+                credentials,
+                cached_token,
+                token_expired,
+            });
         }
 
-        drop(state);
-
-        if token_expired && credentials.is_none() {
-            let mut state = self.ivars().state.borrow_mut();
-            state.push_log(format!("{} [ERROR] No credentials found", timestamp()));
-            drop(state);
-            self.ivars().fetch_in_progress.set(false);
-            self.show_error();
+        if jobs.is_empty() {
+            for line in logs {
+                state.push_log(line);
+            }
             return;
         }
+        state.push_log(format!("{} Fetching usage data...", timestamp()));
+        for line in logs {
+            state.push_log(line);
+        }
+        drop(state);
 
+        self.ivars().fetch_in_progress.set(true);
         let handle = MainThreadHandle::new(self);
-
         std::thread::spawn(move || {
             // --- Background thread: all network I/O happens here ---
-            let (token, new_token_info) = if token_expired {
-                let creds = credentials.unwrap(); // safe: checked above
-                match api::get_access_token(&creds) {
-                    Some(result) => {
-                        let info = (result.access_token.clone(), result.expires_in_secs);
-                        (Some(result.access_token), Some(info))
-                    }
-                    None => (None, None),
-                }
-            } else {
-                (cached_token, None)
-            };
-
-            let Some(token) = token else {
-                dispatch_main(move || {
-                    // SAFETY: dispatch_main runs on the main thread; AppDelegate is process-lived.
-                    let app = unsafe { handle.get() };
-                    let mut state = app.ivars().state.borrow_mut();
-                    state.push_log(format!("{} [ERROR] No access token", timestamp()));
-                    drop(state);
-                    app.ivars().fetch_in_progress.set(false);
-                    app.show_error();
-                });
-                return;
-            };
-
-            let fetch_result = api::fetch_usage(&token);
+            let results: Vec<(String, FetchOutcome)> = jobs
+                .into_iter()
+                .map(|job| (job.service.clone(), run_fetch_job(job)))
+                .collect();
 
             // --- Dispatch back to main thread for UI updates ---
             dispatch_main(move || {
                 // SAFETY: dispatch_main runs on the main thread; AppDelegate is process-lived.
                 let app = unsafe { handle.get() };
-
-                // Update token cache if we refreshed
-                if let Some((new_token, expires_in)) = new_token_info {
-                    let mut state = app.ivars().state.borrow_mut();
-                    state.cached_token = Some(new_token);
-                    if let Some(secs) = expires_in {
-                        let buffer = secs.saturating_sub(60);
-                        state.cached_token_expires = Some(
-                            std::time::Instant::now() + std::time::Duration::from_secs(buffer),
-                        );
-                    }
-                    drop(state);
-                }
-
-                match fetch_result {
-                    FetchResult::Ok(data) => {
-                        let windows = api::parse_usage(&data);
-                        let credits = api::parse_credits(&data);
-                        let primary = windows
-                            .iter()
-                            .find(|w| w.label == "5h")
-                            .cloned()
-                            .or_else(|| windows.first().cloned());
-
-                        let mut state = app.ivars().state.borrow_mut();
-                        state.push_log(format!(
-                            "{} Got {} usage windows",
-                            timestamp(),
-                            windows.len()
-                        ));
-                        state.rate_limit_backoff = 0;
-                        state.last_windows = windows;
-                        state.last_primary = primary.clone();
-                        state.last_credits = credits;
-                        drop(state);
-                        app.ivars().fetch_in_progress.set(false);
-
-                        app.refresh_icon(IconMode::Normal);
-                        app.check_and_fire_alert();
-                        app.rebuild_menu();
-                    }
-                    FetchResult::RateLimited(retry_after) => {
-                        app.ivars().fetch_in_progress.set(false);
-                        app.enter_rate_limit_pause(retry_after);
-                    }
-                    FetchResult::AuthError => {
-                        let mut state = app.ivars().state.borrow_mut();
-                        state.cached_token = None;
-                        state.cached_token_expires = None;
-                        state.push_log(format!("{} [WARN] Auth error, will retry", timestamp()));
-                        drop(state);
-                        app.ivars().fetch_in_progress.set(false);
-                        app.show_error();
-                    }
-                    FetchResult::Error(e) => {
-                        let mut state = app.ivars().state.borrow_mut();
-                        state.cached_token = None;
-                        state.cached_token_expires = None;
-                        state.push_log(format!("{} [ERROR] {}", timestamp(), e));
-                        drop(state);
-                        app.ivars().fetch_in_progress.set(false);
-                        app.show_error();
-                    }
-                }
+                app.apply_fetch_results(results);
             });
         });
     }
 
-    fn show_error(&self) {
-        let state = self.ivars().state.borrow();
-        let have_data = !state.last_windows.is_empty();
-        drop(state);
-        if have_data {
-            self.refresh_icon(IconMode::Normal);
-        } else {
-            self.refresh_icon(IconMode::Error);
+    /// Fold a fetch cycle's results into each account, then redraw and check alerts.
+    fn apply_fetch_results(&self, results: Vec<(String, FetchOutcome)>) {
+        let mut state = self.ivars().state.borrow_mut();
+        let now = Instant::now();
+        let mut logs: Vec<String> = Vec::new();
+        let multiple = state.accounts.len() > 1;
+
+        for (service, outcome) in results {
+            // The account may have been removed while the fetch was in flight.
+            let Some(acct) = state.accounts.iter_mut().find(|a| a.id.service == service) else {
+                continue;
+            };
+            let tag = account_tag(multiple, &acct.id.label);
+
+            let result = match outcome {
+                FetchOutcome::NoCredentials => {
+                    acct.has_credentials = false;
+                    acct.errored = true;
+                    logs.push(format!(
+                        "{} [ERROR] {}No credentials found",
+                        timestamp(),
+                        tag
+                    ));
+                    continue;
+                }
+                FetchOutcome::NoToken => {
+                    acct.errored = true;
+                    logs.push(format!("{} [ERROR] {}No access token", timestamp(), tag));
+                    continue;
+                }
+                FetchOutcome::Fetched { new_token, result } => {
+                    if let Some((token, expires_in)) = new_token {
+                        acct.cached_token = Some(token);
+                        if let Some(secs) = expires_in {
+                            let buffer = secs.saturating_sub(60);
+                            acct.cached_token_expires =
+                                Some(now + std::time::Duration::from_secs(buffer));
+                        }
+                    }
+                    result
+                }
+            };
+
+            match result {
+                FetchResult::Ok(data) => {
+                    let windows = api::parse_usage(&data);
+                    acct.last_credits = api::parse_credits(&data);
+                    acct.last_primary = windows
+                        .iter()
+                        .find(|w| w.label == "5h")
+                        .cloned()
+                        .or_else(|| windows.first().cloned());
+                    logs.push(format!(
+                        "{} {}Got {} usage windows",
+                        timestamp(),
+                        tag,
+                        windows.len()
+                    ));
+                    acct.last_windows = windows;
+                    acct.errored = false;
+                    acct.rate_limit_backoff = 0;
+                }
+                FetchResult::RateLimited(retry_after) => {
+                    acct.rate_limit_backoff += 1;
+                    let pause = rate_limit_pause(retry_after, acct.rate_limit_backoff);
+                    acct.rate_limit_resume = Some(now + std::time::Duration::from_secs(pause));
+                    logs.push(format!(
+                        "{} {}Pausing polling for {}s due to rate limit (attempt {})",
+                        timestamp(),
+                        tag,
+                        pause,
+                        acct.rate_limit_backoff
+                    ));
+                }
+                FetchResult::AuthError => {
+                    acct.cached_token = None;
+                    acct.cached_token_expires = None;
+                    acct.errored = true;
+                    logs.push(format!(
+                        "{} [WARN] {}Auth error, will retry",
+                        timestamp(),
+                        tag
+                    ));
+                }
+                FetchResult::Error(e) => {
+                    acct.cached_token = None;
+                    acct.cached_token_expires = None;
+                    acct.errored = true;
+                    logs.push(format!("{} [ERROR] {}{}", timestamp(), tag, e));
+                }
+            }
         }
+        for line in logs {
+            state.push_log(line);
+        }
+        drop(state);
+        self.ivars().fetch_in_progress.set(false);
+
+        self.reschedule_rate_limit_timers();
+        self.refresh_icon_for_state();
+        self.check_and_fire_alert();
         self.rebuild_menu();
     }
 
-    fn enter_rate_limit_pause(&self, retry_after: u64) {
+    /// Point the resume timer at the earliest per-account rate-limit expiry, and keep
+    /// the menu countdown ticking while any account is paused.
+    fn reschedule_rate_limit_timers(&self) {
         let mut state = self.ivars().state.borrow_mut();
-        state.rate_limit_backoff += 1;
-
-        let pause = if retry_after > 0 {
-            retry_after.min(RATE_LIMIT_PAUSE_MAX)
-        } else {
-            (RATE_LIMIT_PAUSE_DEFAULT * 2u64.pow(state.rate_limit_backoff - 1))
-                .min(RATE_LIMIT_PAUSE_MAX)
-        };
-
-        state.rate_limited = true;
-        state.rate_limit_resume = Some(Instant::now() + std::time::Duration::from_secs(pause));
-        let backoff = state.rate_limit_backoff;
-        state.push_log(format!(
-            "{} Pausing polling for {}s due to rate limit (attempt {})",
-            timestamp(),
-            pause,
-            backoff
-        ));
+        let now = Instant::now();
+        let earliest = state
+            .accounts
+            .iter()
+            .filter_map(|a| a.rate_limit_resume)
+            .filter(|&r| r > now)
+            .min();
 
         if let Some(ref t) = state.rate_limit_timer {
             t.invalidate();
         }
-        if let Some(ref t) = state.rate_limit_countdown_timer {
-            t.invalidate();
-        }
+        state.rate_limit_timer = None;
+        let Some(resume_at) = earliest else {
+            if let Some(ref t) = state.rate_limit_countdown_timer {
+                t.invalidate();
+            }
+            state.rate_limit_countdown_timer = None;
+            return;
+        };
 
+        let delay = resume_at
+            .saturating_duration_since(now)
+            .as_secs_f64()
+            .max(1.0);
         unsafe {
             let this: Retained<NSObject> = Retained::into_super(self.retain());
             state.rate_limit_timer = Some(
                 NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                    pause as f64,
+                    delay,
                     &this,
                     sel!(rateLimitResume:),
                     None,
                     false,
                 ),
             );
-            let this2: Retained<NSObject> = Retained::into_super(self.retain());
-            state.rate_limit_countdown_timer = Some(
-                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                    10.0,
-                    &this2,
-                    sel!(rateLimitCountdown:),
-                    None,
-                    true,
-                ),
-            );
+            if state.rate_limit_countdown_timer.is_none() {
+                let this2: Retained<NSObject> = Retained::into_super(self.retain());
+                state.rate_limit_countdown_timer = Some(
+                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        10.0,
+                        &this2,
+                        sel!(rateLimitCountdown:),
+                        None,
+                        true,
+                    ),
+                );
+            }
         }
-        drop(state);
-
-        self.refresh_icon(IconMode::Paused);
-        self.rebuild_menu();
     }
 
+    /// Lift every account's rate-limit pause (a manual refresh overrides the backoff).
     fn clear_rate_limit(&self) {
         let mut state = self.ivars().state.borrow_mut();
-        state.rate_limited = false;
-        state.rate_limit_backoff = 0;
-        state.rate_limit_resume = None;
-        if let Some(ref t) = state.rate_limit_timer {
-            t.invalidate();
+        for acct in state.accounts.iter_mut() {
+            acct.rate_limit_resume = None;
+            acct.rate_limit_backoff = 0;
         }
-        state.rate_limit_timer = None;
-        if let Some(ref t) = state.rate_limit_countdown_timer {
-            t.invalidate();
-        }
-        state.rate_limit_countdown_timer = None;
+        drop(state);
+        self.reschedule_rate_limit_timers();
     }
 
     fn rebuild_menu(&self) {
@@ -1035,66 +1472,14 @@ impl AppDelegate {
             let mono_small = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 11.0)
                 .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
 
-            // Rate-limit banner
-            if state.rate_limited
-                && let Some(ref resume_at) = state.rate_limit_resume
-            {
-                let remaining = resume_at
-                    .saturating_duration_since(Instant::now())
-                    .as_secs();
-                let mins = remaining / 60;
-                let secs = remaining % 60;
-                let banner = styled_item(
-                    &format!(
-                        "\u{26a0}\u{fe0f}  Rate limited \u{2014} polling paused ({mins}m {secs}s)"
-                    ),
-                    &mono,
-                    Some(&NSColor::systemOrangeColor()),
-                    mtm,
-                );
-                menu.addItem(&banner);
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-
-            // Usage windows
-            if state.last_windows.is_empty() {
-                menu.addItem(&styled_item(
-                    "Loading...",
-                    &mono,
-                    Some(&NSColor::secondaryLabelColor()),
-                    mtm,
-                ));
-            } else {
-                let has_7d = state.last_windows.iter().any(|w| w.label == "7d");
-                for w in &state.last_windows {
-                    let pct = (w.utilization * 100.0) as i32;
-                    let reset = api::format_reset_time(w.resets_at.as_deref());
-
-                    let label_text = format!(" {}: {}%  ", w.label, pct);
-                    let line = gradient_bar_item(&label_text, w.utilization, 20, &mono, mtm);
-                    line.setImage(Some(&gauge::create_gauge_icon(w.utilization, None, 16.0)));
-                    menu.addItem(&line);
-
-                    let reset_item = styled_item(
-                        &format!("       Resets in: {}", reset),
-                        &mono_small,
-                        None,
-                        mtm,
-                    );
-                    menu.addItem(&reset_item);
-                    menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-                    // Credits sit directly under the weekly window they top up.
-                    if w.label == "7d"
-                        && let Some(ref c) = state.last_credits
-                    {
-                        add_credits_items(menu, c, &mono, &mono_small, mtm);
-                    }
+            let visible = visible_accounts(&state.accounts);
+            let multiple = visible.len() > 1;
+            let header_font = NSFont::boldSystemFontOfSize(12.0);
+            for acct in visible {
+                if multiple {
+                    menu.addItem(&styled_item(&acct.id.label, &header_font, None, mtm));
                 }
-                // No weekly window to anchor to — fall back to the end of the list.
-                if !has_7d && let Some(ref c) = state.last_credits {
-                    add_credits_items(menu, c, &mono, &mono_small, mtm);
-                }
+                add_account_items(menu, acct, &mono, &mono_small, mtm);
             }
 
             // Actions
@@ -1137,6 +1522,20 @@ impl AppDelegate {
                 &this,
                 mtm,
             ));
+
+            let show_fable_label = if state.show_fable {
+                "Show Fable Dial: On"
+            } else {
+                "Show Fable Dial: Off"
+            };
+            menu.addItem(&action_item(
+                show_fable_label,
+                sel!(toggleShowFable:),
+                &this,
+                mtm,
+            ));
+
+            menu.addItem(&accounts_item(&state.accounts, &this, mtm));
 
             // Interval submenu
             let interval_item = NSMenuItem::new(mtm);
@@ -1204,6 +1603,21 @@ impl AppDelegate {
                     sel!(setAlertCredits100:),
                 ],
                 state.alert_threshold_credits,
+                &this,
+                mtm,
+            ));
+
+            menu.addItem(&alert_threshold_item(
+                "Fable Alert Threshold",
+                &[
+                    sel!(setAlertFable75:),
+                    sel!(setAlertFable80:),
+                    sel!(setAlertFable85:),
+                    sel!(setAlertFable90:),
+                    sel!(setAlertFable95:),
+                    sel!(setAlertFable100:),
+                ],
+                state.alert_threshold_fable,
                 &this,
                 mtm,
             ));
@@ -1337,6 +1751,124 @@ fn styled_item(
     };
     item.setAttributedTitle(Some(&attr_str));
     item.setEnabled(true);
+    item
+}
+
+/// Render one account's dropdown section: any rate-limit banner or error, then each
+/// usage window with its reset countdown, with credits under the 7d window.
+fn add_account_items(
+    menu: &NSMenu,
+    acct: &Account,
+    mono: &NSFont,
+    mono_small: &NSFont,
+    mtm: MainThreadMarker,
+) {
+    if let Some(resume_at) = acct.rate_limit_resume {
+        let remaining = resume_at
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        if remaining > 0 {
+            let (mins, secs) = (remaining / 60, remaining % 60);
+            menu.addItem(&styled_item(
+                &format!(
+                    "\u{26a0}\u{fe0f}  Rate limited \u{2014} polling paused ({mins}m {secs}s)"
+                ),
+                mono,
+                Some(&NSColor::systemOrangeColor()),
+                mtm,
+            ));
+        }
+    }
+
+    if acct.last_windows.is_empty() {
+        let (text, color) = if !acct.has_credentials {
+            (
+                " No login found \u{2014} run `claude login`".to_string(),
+                NSColor::systemOrangeColor(),
+            )
+        } else if acct.errored {
+            (
+                " Couldn't load usage \u{2014} see Recent Logs".to_string(),
+                NSColor::systemOrangeColor(),
+            )
+        } else {
+            ("Loading...".to_string(), NSColor::secondaryLabelColor())
+        };
+        menu.addItem(&styled_item(&text, mono, Some(&color), mtm));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        return;
+    }
+
+    let has_7d = acct.last_windows.iter().any(|w| w.label == "7d");
+    for w in &acct.last_windows {
+        let pct = (w.utilization * 100.0) as i32;
+        let reset = api::format_reset_time(w.resets_at.as_deref());
+
+        let label_text = format!(" {}: {}%  ", w.label, pct);
+        let line = gradient_bar_item(&label_text, w.utilization, 20, mono, mtm);
+        line.setImage(Some(&gauge::create_gauge_icon(w.utilization, None, 16.0)));
+        menu.addItem(&line);
+
+        menu.addItem(&styled_item(
+            &format!("       Resets in: {}", reset),
+            mono_small,
+            None,
+            mtm,
+        ));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        // Credits sit directly under the weekly window they top up.
+        if w.label == "7d"
+            && let Some(ref c) = acct.last_credits
+        {
+            add_credits_items(menu, c, mono, mono_small, mtm);
+        }
+    }
+    // No weekly window to anchor to — fall back to the end of the list.
+    if !has_7d && let Some(ref c) = acct.last_credits {
+        add_credits_items(menu, c, mono, mono_small, mtm);
+    }
+}
+
+/// The Accounts submenu: the default login, each extra config dir with a Remove
+/// action, and an entry to add another config dir.
+fn accounts_item(
+    accounts: &[Account],
+    target: &NSObject,
+    mtm: MainThreadMarker,
+) -> Retained<NSMenuItem> {
+    let item = NSMenuItem::new(mtm);
+    item.setTitle(&NSString::from_str("Accounts"));
+    let submenu = NSMenu::new(mtm);
+    submenu.setAutoenablesItems(false);
+
+    let mut extra_index: isize = 0;
+    for acct in accounts {
+        let title = format!("{} ({})", acct.id.label, acct.id.location());
+        let row = NSMenuItem::new(mtm);
+        row.setTitle(&NSString::from_str(&title));
+        if acct.id.config_dir.is_some() {
+            let row_menu = NSMenu::new(mtm);
+            let remove = action_item("Remove", sel!(removeAccount:), target, mtm);
+            remove.setTag(extra_index);
+            row_menu.addItem(&remove);
+            row.setSubmenu(Some(&row_menu));
+            extra_index += 1;
+        } else {
+            // The default login can't be removed; it hides itself when absent.
+            row.setEnabled(false);
+        }
+        submenu.addItem(&row);
+    }
+
+    submenu.addItem(&NSMenuItem::separatorItem(mtm));
+    submenu.addItem(&action_item(
+        "Add Claude Config Folder\u{2026}",
+        sel!(addAccount:),
+        target,
+        mtm,
+    ));
+    item.setSubmenu(Some(&submenu));
     item
 }
 
@@ -1501,6 +2033,10 @@ fn save_preferences(prefs: &Preferences) {
         prefs.alert_threshold_credits,
         &NSString::from_str("alert_threshold_credits"),
     );
+    defaults.setDouble_forKey(
+        prefs.alert_threshold_fable,
+        &NSString::from_str("alert_threshold_fable"),
+    );
     defaults.setBool_forKey(
         prefs.polling_enabled,
         &NSString::from_str("polling_enabled"),
@@ -1510,6 +2046,12 @@ fn save_preferences(prefs: &Preferences) {
         &NSString::from_str("show_both_windows"),
     );
     defaults.setBool_forKey(prefs.show_credits, &NSString::from_str("show_credits"));
+    defaults.setBool_forKey(prefs.show_fable, &NSString::from_str("show_fable"));
+    let dirs = NSString::from_str(&accounts::join_dirs(&prefs.extra_config_dirs));
+    // SAFETY: an NSString is a valid property-list object for NSUserDefaults.
+    unsafe {
+        defaults.setObject_forKey(Some(&dirs), &NSString::from_str("extra_config_dirs"));
+    }
 }
 
 fn load_preferences() -> Preferences {
@@ -1537,9 +2079,15 @@ fn load_preferences() -> Preferences {
             "alert_threshold_credits",
             ALERT_THRESHOLD_CREDITS_DEFAULT,
         ),
+        alert_threshold_fable: double_pref("alert_threshold_fable", ALERT_THRESHOLD_FABLE_DEFAULT),
         polling_enabled: bool_pref("polling_enabled", true),
         show_both_windows: bool_pref("show_both_windows", SHOW_BOTH_WINDOWS_DEFAULT),
         show_credits: bool_pref("show_credits", SHOW_CREDITS_DEFAULT),
+        show_fable: bool_pref("show_fable", SHOW_FABLE_DEFAULT),
+        extra_config_dirs: defaults
+            .stringForKey(&NSString::from_str("extra_config_dirs"))
+            .map(|s| accounts::parse_dirs(&s.to_string()))
+            .unwrap_or_default(),
     }
 }
 
@@ -1583,10 +2131,147 @@ mod tests {
 
     fn window(label: &'static str, utilization: f64) -> UsageWindow {
         UsageWindow {
-            label,
+            key: label.to_lowercase(),
+            label: label.to_string(),
             utilization,
             resets_at: None,
         }
+    }
+
+    fn fable(utilization: f64) -> UsageWindow {
+        UsageWindow {
+            key: api::FABLE_KEY.to_string(),
+            label: "Fable".to_string(),
+            utilization,
+            resets_at: None,
+        }
+    }
+
+    fn account(config_dir: Option<&str>) -> Account {
+        Account::new(AccountId {
+            config_dir: config_dir.map(String::from),
+            service: crate::keychain::service_name(config_dir),
+            label: config_dir.unwrap_or("Default").to_string(),
+        })
+    }
+
+    fn with_usage(mut a: Account, windows: Vec<UsageWindow>) -> Account {
+        a.last_primary = windows.iter().find(|w| w.label == "5h").cloned();
+        a.last_windows = windows;
+        a
+    }
+
+    const ALL_DIALS: DialPrefs = DialPrefs {
+        show_both_windows: true,
+        show_fable: true,
+        show_credits: true,
+    };
+    const NO_EXTRA_DIALS: DialPrefs = DialPrefs {
+        show_both_windows: false,
+        show_fable: false,
+        show_credits: false,
+    };
+
+    fn spec(primary: f64, secondary: Option<f64>) -> gauge::GaugeSpec {
+        gauge::GaugeSpec { primary, secondary }
+    }
+
+    #[test]
+    fn test_gauge_specs_default_is_5h_with_7d_underlay() {
+        let a = with_usage(
+            account(None),
+            vec![window("5h", 0.1), window("7d", 0.3), fable(0.5)],
+        );
+        assert_eq!(a.gauge_specs(NO_EXTRA_DIALS), vec![spec(0.1, Some(0.3))]);
+    }
+
+    #[test]
+    fn test_gauge_specs_all_dials_in_order() {
+        let mut a = with_usage(
+            account(None),
+            vec![window("5h", 0.1), window("7d", 0.3), fable(0.5)],
+        );
+        a.last_credits = Some(credits(0.7, 7, 10));
+        assert_eq!(
+            a.gauge_specs(ALL_DIALS),
+            vec![
+                spec(0.1, None),
+                spec(0.3, None),
+                spec(0.5, None),
+                spec(0.7, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_gauge_specs_fable_dial_omitted_when_api_has_no_fable_limit() {
+        let a = with_usage(account(None), vec![window("5h", 0.1)]);
+        let prefs = DialPrefs {
+            show_fable: true,
+            ..NO_EXTRA_DIALS
+        };
+        assert_eq!(a.gauge_specs(prefs), vec![spec(0.1, None)]);
+    }
+
+    #[test]
+    fn test_dials_status_only_without_data() {
+        let now = Instant::now();
+        let mut a = account(None);
+        a.errored = true;
+        assert_eq!(a.dials(ALL_DIALS, now), vec![gauge::Dial::Error]);
+        a.rate_limit_resume = Some(now + std::time::Duration::from_secs(60));
+        assert_eq!(a.dials(ALL_DIALS, now), vec![gauge::Dial::Paused]);
+
+        // With data, a failing account keeps showing its last known usage.
+        let a = with_usage(a, vec![window("5h", 0.2)]);
+        assert_eq!(
+            a.dials(NO_EXTRA_DIALS, now),
+            vec![gauge::Dial::Gauge(spec(0.2, None))]
+        );
+    }
+
+    #[test]
+    fn test_visible_accounts_hides_logged_out_default_only_alongside_others() {
+        let mut default = account(None);
+        default.has_credentials = false;
+        let solo = vec![default];
+        assert_eq!(visible_accounts(&solo).len(), 1);
+
+        let mut default = account(None);
+        default.has_credentials = false;
+        let both = vec![default, account(Some("/x/.claude-work"))];
+        let visible = visible_accounts(&both);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id.config_dir.as_deref(), Some("/x/.claude-work"));
+    }
+
+    #[test]
+    fn test_build_accounts_keeps_existing_state_and_order() {
+        let mut work = account(Some("/x/.claude-work"));
+        work.alert_fired = true;
+        let existing = vec![account(None), work];
+        let dirs = vec!["/x/.claude-home".to_string(), "/x/.claude-work".to_string()];
+        let accounts = build_accounts(&dirs, existing);
+        let order: Vec<Option<&str>> = accounts
+            .iter()
+            .map(|a| a.id.config_dir.as_deref())
+            .collect();
+        assert_eq!(
+            order,
+            [None, Some("/x/.claude-home"), Some("/x/.claude-work")]
+        );
+        assert!(accounts[2].alert_fired, "state carried over");
+        assert!(!accounts[1].alert_fired);
+    }
+
+    #[test]
+    fn test_rate_limit_pause() {
+        assert_eq!(rate_limit_pause(30, 1), 30);
+        assert_eq!(rate_limit_pause(10_000, 1), RATE_LIMIT_PAUSE_MAX);
+        assert_eq!(rate_limit_pause(0, 1), 60);
+        assert_eq!(rate_limit_pause(0, 2), 120);
+        assert_eq!(rate_limit_pause(0, 3), 240);
+        assert_eq!(rate_limit_pause(0, 50), RATE_LIMIT_PAUSE_MAX);
     }
 
     fn credits(utilization: f64, used_minor: i64, limit_minor: i64) -> Credits {
@@ -1700,6 +2385,26 @@ mod tests {
     #[test]
     fn test_primary_is_seven_day_false_when_no_primary() {
         assert!(!primary_is_seven_day(&None));
+    }
+
+    #[test]
+    fn test_alert_checks_includes_fable_on_its_own_slot() {
+        let windows = vec![window("5h", 0.05), window("7d", 0.3), fable(0.9)];
+        let checks = alert_checks(&Some(window("5h", 0.05)), &windows);
+        let slots: Vec<AlertSlot> = checks.iter().map(|(_, s)| *s).collect();
+        assert_eq!(
+            slots,
+            [AlertSlot::FiveHour, AlertSlot::SevenDay, AlertSlot::Fable]
+        );
+        assert_eq!(checks[2].0.utilization, 0.9);
+    }
+
+    #[test]
+    fn test_alert_checks_primary_fallen_back_to_fable_checked_once() {
+        let windows = vec![fable(0.9)];
+        let checks = alert_checks(&Some(fable(0.9)), &windows);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].1, AlertSlot::Fable);
     }
 
     #[test]

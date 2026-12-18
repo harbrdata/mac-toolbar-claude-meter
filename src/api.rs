@@ -122,7 +122,10 @@ pub fn fetch_usage(access_token: &str) -> FetchResult {
 
 #[derive(Debug, Clone)]
 pub struct UsageWindow {
-    pub label: &'static str,
+    /// Stable identifier: the API key for top-level windows (`five_hour`), or the
+    /// `scope_key` for model-scoped limits (`fable`).
+    pub key: String,
+    pub label: String,
     pub utilization: f64,
     pub resets_at: Option<String>,
 }
@@ -140,6 +143,9 @@ const USAGE_WINDOWS: &[(&str, &str)] = &[
 /// doesn't log them as unknown.
 const NON_WINDOW_KEYS: &[&str] = &["extra_usage"];
 
+/// Key of the model-scoped weekly limit for Fable, as returned in `limits[].scope_key`.
+pub const FABLE_KEY: &str = "fable";
+
 pub fn parse_usage(data: &serde_json::Value) -> Vec<UsageWindow> {
     // Warn about unknown top-level keys that look like usage windows
     if let Some(obj) = data.as_object() {
@@ -155,7 +161,7 @@ pub fn parse_usage(data: &serde_json::Value) -> Vec<UsageWindow> {
         }
     }
 
-    USAGE_WINDOWS
+    let mut windows: Vec<UsageWindow> = USAGE_WINDOWS
         .iter()
         .filter_map(|(key, label)| {
             let window = data.get(*key)?;
@@ -165,12 +171,74 @@ pub fn parse_usage(data: &serde_json::Value) -> Vec<UsageWindow> {
                 .and_then(|v| v.as_str())
                 .map(String::from);
             Some(UsageWindow {
-                label,
+                key: key.to_string(),
+                label: label.to_string(),
                 utilization: raw_util / 100.0,
                 resets_at,
             })
         })
+        .collect();
+
+    // A scoped limit can describe the same model as a legacy top-level window (e.g.
+    // Opus); the top-level one wins so the menu never lists a model twice.
+    for scoped in parse_scoped_limits(data) {
+        if !windows
+            .iter()
+            .any(|w| w.label.eq_ignore_ascii_case(&scoped.label))
+        {
+            windows.push(scoped);
+        }
+    }
+    windows
+}
+
+/// Model-scoped weekly limits (e.g. Fable) from the `limits` array. These carry no
+/// top-level key of their own: each is a `weekly_scoped` entry identified by
+/// `scope_key`, with the display name under `scope.model`.
+fn parse_scoped_limits(data: &serde_json::Value) -> Vec<UsageWindow> {
+    let Some(limits) = data.get("limits").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    limits
+        .iter()
+        .filter(|l| l.get("kind").and_then(|k| k.as_str()) == Some("weekly_scoped"))
+        .filter_map(|l| {
+            let scope = l.get("scope");
+            let display_name = scope
+                .and_then(|s| s.get("model").or_else(|| s.get("surface")))
+                .and_then(|m| m.get("display_name"))
+                .and_then(|n| n.as_str());
+            let scope_key = l.get("scope_key").and_then(|k| k.as_str());
+            let label = display_name
+                .map(String::from)
+                .or_else(|| scope_key.map(capitalize))?;
+            let key = scope_key
+                .map(String::from)
+                .unwrap_or_else(|| label.to_lowercase());
+            let percent = l
+                .get("percent_precise")
+                .and_then(|v| v.as_f64())
+                .or_else(|| l.get("percent").and_then(|v| v.as_f64()))?;
+            let resets_at = l
+                .get("resets_at")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            Some(UsageWindow {
+                key,
+                label,
+                utilization: percent / 100.0,
+                resets_at,
+            })
+        })
         .collect()
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// Usage credits ("extra usage") — the pay-as-you-go spend that covers you once a plan
@@ -493,6 +561,82 @@ mod tests {
         let c = parse_credits(&data).unwrap();
         assert_eq!(c.utilization, 0.0);
         assert_eq!(c.remaining_minor(), 0);
+    }
+
+    fn fable_limit(percent_precise: Option<f64>, percent: i64) -> serde_json::Value {
+        json!({
+            "kind": "weekly_scoped",
+            "group": "weekly",
+            "percent": percent,
+            "percent_precise": percent_precise,
+            "resets_at": "2026-12-21T05:00:00+00:00",
+            "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
+            "scope_key": "fable",
+        })
+    }
+
+    #[test]
+    fn test_parse_usage_includes_scoped_fable_limit() {
+        let data = json!({
+            "five_hour": { "utilization": 5.0 },
+            "seven_day": { "utilization": 33.0 },
+            "limits": [
+                { "kind": "session", "percent": 5, "scope": null },
+                { "kind": "weekly_all", "percent": 33, "scope": null },
+                fable_limit(Some(12.5), 12),
+            ],
+        });
+        let windows = parse_usage(&data);
+        let labels: Vec<&str> = windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "7d", "Fable"]);
+        let fable = &windows[2];
+        assert_eq!(fable.key, FABLE_KEY);
+        assert!((fable.utilization - 0.125).abs() < 1e-9);
+        assert_eq!(
+            fable.resets_at.as_deref(),
+            Some("2026-12-21T05:00:00+00:00")
+        );
+    }
+
+    #[test]
+    fn test_parse_usage_scoped_limit_falls_back_to_integer_percent() {
+        let data = json!({ "limits": [fable_limit(None, 40)] });
+        let windows = parse_usage(&data);
+        assert_eq!(windows.len(), 1);
+        assert!((windows[0].utilization - 0.40).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_parse_usage_scoped_limit_label_from_scope_key_when_unnamed() {
+        let data = json!({
+            "limits": [{ "kind": "weekly_scoped", "percent": 10, "scope": null, "scope_key": "fable" }],
+        });
+        let windows = parse_usage(&data);
+        assert_eq!(windows[0].label, "Fable");
+        assert_eq!(windows[0].key, "fable");
+    }
+
+    #[test]
+    fn test_parse_usage_scoped_limit_does_not_duplicate_top_level_window() {
+        let data = json!({
+            "seven_day_opus": { "utilization": 20.0 },
+            "limits": [{
+                "kind": "weekly_scoped",
+                "percent": 99,
+                "scope": { "model": { "display_name": "Opus" } },
+                "scope_key": "opus",
+            }],
+        });
+        let windows = parse_usage(&data);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].key, "seven_day_opus");
+        assert!((windows[0].utilization - 0.20).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_parse_usage_ignores_scoped_limit_without_percent() {
+        let data = json!({ "limits": [{ "kind": "weekly_scoped", "scope_key": "fable" }] });
+        assert!(parse_usage(&data).is_empty());
     }
 
     #[test]

@@ -156,14 +156,28 @@ pub fn create_gauge_icon(primary: f64, secondary: Option<f64>, size: f64) -> Ret
 }
 
 /// One gauge in a status-bar row: a primary value plus an optional muted underlay.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GaugeSpec {
     pub primary: f64,
     pub secondary: Option<f64>,
 }
 
+/// One dial slot in the status bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Dial {
+    Gauge(GaugeSpec),
+    /// Waiting out a rate limit with no data to show yet.
+    Paused,
+    /// Fetching failed with no data to show yet.
+    Error,
+}
+
 /// Gap between adjacent gauges in a row, as a fraction of `size`.
 const GAUGE_GAP: f64 = 0.15;
+
+/// Gap between account groups, as a fraction of `size`. Wider than `GAUGE_GAP` so each
+/// account's dials read as a unit; a thin divider sits in the middle of it.
+const GROUP_GAP: f64 = 0.55;
 
 /// Total width of a row of `count` gauges, as a multiple of `size`.
 pub fn row_width_mult(count: usize) -> f64 {
@@ -171,48 +185,79 @@ pub fn row_width_mult(count: usize) -> f64 {
     n + (n - 1.0) * GAUGE_GAP
 }
 
-pub fn create_gauge_row_icon(specs: Vec<GaugeSpec>, size: f64) -> Retained<NSImage> {
-    let width = size * row_width_mult(specs.len());
+/// Total width of several account groups of dials, as a multiple of `size`.
+pub fn groups_width_mult(counts: &[usize]) -> f64 {
+    if counts.is_empty() {
+        return row_width_mult(1);
+    }
+    counts.iter().map(|&c| row_width_mult(c)).sum::<f64>() + (counts.len() - 1) as f64 * GROUP_GAP
+}
+
+pub fn create_dial_groups_icon(groups: Vec<Vec<Dial>>, size: f64) -> Retained<NSImage> {
+    let counts: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+    let width = size * groups_width_mult(&counts);
     create_image_with_drawing(width, size, move |_w, h| {
         let cy = h / 2.0;
-        for (i, spec) in specs.iter().enumerate() {
-            let cx = i as f64 * size * (1.0 + GAUGE_GAP) + size / 2.0;
-            draw_gauge_at(cx, cy, size, spec.primary, spec.secondary);
+        let mut x = 0.0;
+        for (gi, group) in groups.iter().enumerate() {
+            if gi > 0 {
+                let divider_x = x + size * GROUP_GAP / 2.0;
+                draw_divider(divider_x, h, size);
+                x += size * GROUP_GAP;
+            }
+            for (i, dial) in group.iter().enumerate() {
+                let cx = x + i as f64 * size * (1.0 + GAUGE_GAP) + size / 2.0;
+                match *dial {
+                    Dial::Gauge(spec) => draw_gauge_at(cx, cy, size, spec.primary, spec.secondary),
+                    Dial::Paused => draw_paused_at(cx, cy, size),
+                    Dial::Error => draw_error_at(cx, cy, size),
+                }
+            }
+            x += size * row_width_mult(group.len().max(1));
         }
     })
 }
 
+fn draw_divider(x: f64, h: f64, size: f64) {
+    let inset = size * 0.2;
+    let rect = NSRect::new(
+        NSPoint::new(x - 0.5, inset),
+        NSSize::new(1.0, h - inset * 2.0),
+    );
+    NSColor::colorWithCalibratedRed_green_blue_alpha(0.5, 0.5, 0.5, 0.6).setFill();
+    NSBezierPath::fillRect(rect);
+}
+
+fn draw_paused_at(cx: f64, cy: f64, size: f64) {
+    let radius = size * 0.46;
+    let inner_r = radius * 0.65;
+
+    let grey = NSColor::colorWithCalibratedRed_green_blue_alpha(0.35, 0.35, 0.35, 1.0);
+    draw_pie_wedge(cx, cy, radius, inner_r, GAUGE_START_DEG, GAUGE_SWEEP, &grey);
+
+    let font = NSFont::boldSystemFontOfSize(size * 0.35);
+    let gray = NSColor::grayColor();
+    draw_text_centered("||", &font, &gray, cx, cy, size);
+}
+
+fn draw_error_at(cx: f64, cy: f64, size: f64) {
+    let radius = size * 0.46;
+    let inner_r = radius * 0.65;
+
+    let dark = NSColor::colorWithCalibratedRed_green_blue_alpha(0.25, 0.25, 0.25, 1.0);
+    draw_pie_wedge(cx, cy, radius, inner_r, GAUGE_START_DEG, GAUGE_SWEEP, &dark);
+
+    let font = NSFont::boldSystemFontOfSize(size * 0.45);
+    let orange = NSColor::orangeColor();
+    draw_text_centered("!", &font, &orange, cx, cy, size);
+}
+
+/// A single paused dial centred in an icon `width_mult` gauges wide, so pausing never
+/// changes the status item's width.
 pub fn create_paused_icon(size: f64, width_mult: f64) -> Retained<NSImage> {
     let width = size * width_mult;
     create_image_with_drawing(width, size, move |w, h| {
-        let cx = w / 2.0;
-        let cy = h / 2.0;
-        let radius = size * 0.46;
-        let inner_r = radius * 0.65;
-
-        let grey = NSColor::colorWithCalibratedRed_green_blue_alpha(0.35, 0.35, 0.35, 1.0);
-        draw_pie_wedge(cx, cy, radius, inner_r, GAUGE_START_DEG, GAUGE_SWEEP, &grey);
-
-        let font = NSFont::boldSystemFontOfSize(size * 0.35);
-        let gray = NSColor::grayColor();
-        draw_text_centered("||", &font, &gray, cx, cy, size);
-    })
-}
-
-pub fn create_error_icon(size: f64, width_mult: f64) -> Retained<NSImage> {
-    let width = size * width_mult;
-    create_image_with_drawing(width, size, move |w, h| {
-        let cx = w / 2.0;
-        let cy = h / 2.0;
-        let radius = size * 0.46;
-        let inner_r = radius * 0.65;
-
-        let dark = NSColor::colorWithCalibratedRed_green_blue_alpha(0.25, 0.25, 0.25, 1.0);
-        draw_pie_wedge(cx, cy, radius, inner_r, GAUGE_START_DEG, GAUGE_SWEEP, &dark);
-
-        let font = NSFont::boldSystemFontOfSize(size * 0.45);
-        let orange = NSColor::orangeColor();
-        draw_text_centered("!", &font, &orange, cx, cy, size);
+        draw_paused_at(w / 2.0, h / 2.0, size);
     })
 }
 
@@ -249,6 +294,15 @@ mod tests {
         assert_eq!(row_width_mult(1), 1.0);
         assert!((row_width_mult(2) - 2.15).abs() < 1e-9);
         assert!((row_width_mult(3) - 3.30).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_groups_width_mult() {
+        assert_eq!(groups_width_mult(&[]), 1.0);
+        assert_eq!(groups_width_mult(&[1]), 1.0);
+        assert!((groups_width_mult(&[2]) - 2.15).abs() < 1e-9);
+        // Two accounts: 2 dials + 1 dial + one group gap.
+        assert!((groups_width_mult(&[2, 1]) - (2.15 + 1.0 + GROUP_GAP)).abs() < 1e-9);
     }
 
     #[test]
