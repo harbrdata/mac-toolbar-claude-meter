@@ -61,10 +61,12 @@ This creates `dist/Claude-o-Meter.dmg` — a universal binary (Intel + Apple Sil
 - 7d usage shown in the same ring as a muted arc behind the 5h fill, so a high weekly total is visible even when the current window is nearly empty
 - Optional **Show Both Windows** mode — two gauges side by side, 5h and 7d
 - Optional **Show Credits Dial** mode — an extra gauge for usage-credit spend against your monthly cap
-- Dropdown with all usage windows: 5h, 7d, Opus, Sonnet, Cowork, OAuth, plus usage credits (percentage spent and balance remaining) under the 7d window
+- Optional **Show Fable Dial** mode — an extra gauge for your weekly Fable limit
+- **Multiple accounts** — add extra Claude config folders (any `CLAUDE_CONFIG_DIR` you log in with) from the Accounts submenu; each account gets its own group of dials in the menu bar and its own section in the dropdown
+- Dropdown with all usage windows: 5h, 7d, Opus, Sonnet, Fable, Cowork, OAuth, plus usage credits (percentage spent and balance remaining) under the 7d window
 - Progress bars and reset time countdowns
 - Configurable refresh interval (1m / 2m / 5m / 10m)
-- Separate usage alert notifications for the 5h window, the 7d window and usage credits, each with its own threshold (75% / 80% / 85% / 90% / 95% / Off; defaults 95%, 80% and 80%)
+- Separate usage alert notifications for the 5h window, the 7d window, the Fable weekly limit and usage credits, each with its own threshold (75% / 80% / 85% / 90% / 95% / Off; defaults 95%, 80%, 80% and 80%)
 - Toggle polling on/off from the menu
 - Start at Login toggle (installs/removes a Launch Agent)
 - Clean uninstall — drag to Trash and the app removes its Launch Agent automatically
@@ -77,6 +79,8 @@ This creates `dist/Claude-o-Meter.dmg` — a universal binary (Intel + Apple Sil
 ## How authentication works
 
 Claude-o-Meter reads the OAuth credentials that the Claude Code CLI stores in your macOS Keychain. When you run `claude login`, Claude Code saves an access token and refresh token to a Keychain entry named `Claude Code-credentials`. This app reads that entry using the `security` command-line tool.
+
+If you run Claude Code with a custom `CLAUDE_CONFIG_DIR` (for example a second account in `~/.claude-work`), Claude Code stores that login under `Claude Code-credentials-<hash>`, where `<hash>` is the first 8 hex characters of the SHA-256 of the folder path. Add the folder via **Accounts → Add Claude Config Folder…** and Claude-o-Meter reads the matching entry. The account is labelled with the email address from that folder's `.claude.json`. If the default `~/.claude` account has no login and you've added other accounts, it is hidden.
 
 The app uses the access token to call the Anthropic usage API (`https://api.anthropic.com/api/oauth/usage`). If the token has expired, it automatically refreshes it using the stored refresh token.
 
