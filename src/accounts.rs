@@ -105,6 +105,11 @@ impl AccountId {
     /// Where the config lives, for the Accounts submenu.
     pub fn location(&self) -> String {
         match &self.config_dir {
+            // `~/.claude` added as its own folder is a separate login from the default
+            // one, so say how it differs rather than show the same path twice.
+            Some(dir) if is_default_dir(dir) => {
+                format!("{}, via CLAUDE_CONFIG_DIR", display_path(dir))
+            }
             Some(dir) => display_path(dir),
             None => "~/.claude".to_string(),
         }
@@ -192,5 +197,13 @@ mod tests {
         a.refresh_label();
         assert_eq!(a.label, "late@example.com");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_location_tells_explicit_default_dir_apart_from_default_login() {
+        let default_dir = home_dir().join(".claude").display().to_string();
+        let explicit = AccountId::new(Some(default_dir));
+        assert_eq!(explicit.location(), "~/.claude, via CLAUDE_CONFIG_DIR");
+        assert_eq!(AccountId::new(None).location(), "~/.claude");
     }
 }

@@ -426,16 +426,27 @@ fn account_tag(multiple: bool, label: &str) -> String {
     }
 }
 
-/// Work for one account in a fetch cycle, gathered on the main thread.
+/// Work for one account in a fetch cycle, gathered on the main thread. The Keychain
+/// read happens on the background thread, since `security` is a subprocess per account.
 struct FetchJob {
     service: String,
-    credentials: Option<serde_json::Value>,
+    /// The cached token, if it hasn't reached its expiry.
     cached_token: Option<String>,
-    token_expired: bool,
+    /// Fingerprint of the Keychain entry the cached token came from.
+    cached_fingerprint: Option<String>,
 }
 
 /// What a background fetch produced for one account.
+struct FetchReport {
+    service: String,
+    /// Fingerprint of the Keychain entry read this cycle; `None` when there's no login.
+    fingerprint: Option<String>,
+    outcome: FetchOutcome,
+}
+
 enum FetchOutcome {
+    /// No Keychain login: nothing was fetched.
+    NoCredentials,
     NoToken,
     Fetched {
         /// A freshly obtained token and its lifetime, to cache.
@@ -444,25 +455,53 @@ enum FetchOutcome {
     },
 }
 
-/// Runs on the background thread: get a token (refreshing if needed) and fetch usage.
-fn run_fetch_job(job: FetchJob) -> FetchOutcome {
-    let (token, new_token) = if job.token_expired {
-        match job.credentials.as_ref().and_then(api::get_access_token) {
+/// Runs on the background thread: read the Keychain, get a token and fetch usage.
+fn run_fetch_job(job: FetchJob) -> FetchReport {
+    let credentials = keychain::read_credentials(&job.service);
+    let fingerprint = credentials.as_ref().map(creds_fingerprint);
+    let outcome = fetch_outcome(
+        job.cached_token,
+        job.cached_fingerprint.as_deref(),
+        credentials.as_ref(),
+        fingerprint.as_deref(),
+        api::get_access_token,
+        api::fetch_usage,
+    );
+    FetchReport {
+        service: job.service,
+        fingerprint,
+        outcome,
+    }
+}
+
+/// Pick a token and fetch with it. A logged-out account fetches nothing even if a
+/// cached token is still valid, so it is never both hidden and still polled. The
+/// cached token is reused only while the Keychain entry it came from is unchanged.
+fn fetch_outcome(
+    cached_token: Option<String>,
+    cached_fingerprint: Option<&str>,
+    credentials: Option<&serde_json::Value>,
+    fingerprint: Option<&str>,
+    get_token: impl FnOnce(&serde_json::Value) -> Option<api::TokenResult>,
+    fetch: impl FnOnce(&str) -> FetchResult,
+) -> FetchOutcome {
+    let Some(credentials) = credentials else {
+        return FetchOutcome::NoCredentials;
+    };
+    let reusable = cached_token.filter(|_| cached_fingerprint == fingerprint);
+    let (token, new_token) = match reusable {
+        Some(token) => (token, None),
+        None => match get_token(credentials) {
             Some(r) => (
-                Some(r.access_token.clone()),
+                r.access_token.clone(),
                 Some((r.access_token, r.expires_in_secs)),
             ),
-            None => (None, None),
-        }
-    } else {
-        (job.cached_token, None)
-    };
-    let Some(token) = token else {
-        return FetchOutcome::NoToken;
+            None => return FetchOutcome::NoToken,
+        },
     };
     FetchOutcome::Fetched {
         new_token,
-        result: api::fetch_usage(&token),
+        result: fetch(&token),
     }
 }
 
@@ -1267,31 +1306,91 @@ impl AppDelegate {
 
         let now = Instant::now();
         let mut state = self.ivars().state.borrow_mut();
-        let mut logs: Vec<String> = Vec::new();
         let mut jobs: Vec<FetchJob> = Vec::new();
-        let multiple = shows_account_names(&state.accounts);
-
         for acct in state.accounts.iter_mut() {
             if !acct.is_due(scope, now) {
                 continue;
             }
             acct.rate_limit_resume = None;
             acct.attempted = true;
+            let token_valid = match acct.cached_token_expires {
+                Some(expires) => now < expires,
+                None => acct.cached_token.is_some(),
+            };
+            jobs.push(FetchJob {
+                service: acct.id.service.clone(),
+                cached_token: acct.cached_token.clone().filter(|_| token_valid),
+                cached_fingerprint: acct.cached_creds_fingerprint.clone(),
+            });
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        state.push_log(format!("{} Fetching usage data...", timestamp()));
+        drop(state);
 
-            // Always read the keychain so we detect account switches / re-logins
-            // before the in-memory token's derived expiry elapses.
-            let credentials = keychain::read_credentials(&acct.id.service);
+        self.ivars().fetch_in_progress.set(true);
+        let handle = MainThreadHandle::new(self);
+        std::thread::spawn(move || {
+            // --- Background thread: Keychain reads and network I/O happen here ---
+            // The Keychain is read every cycle so account switches and re-logins are
+            // picked up before the cached token's expiry.
+            let reports: Vec<FetchReport> = jobs.into_iter().map(run_fetch_job).collect();
+
+            // --- Dispatch back to main thread for UI updates ---
+            dispatch_main(move || {
+                // SAFETY: dispatch_main runs on the main thread; AppDelegate is process-lived.
+                let app = unsafe { handle.get() };
+                app.apply_fetch_results(reports);
+            });
+        });
+    }
+
+    /// Fold a fetch cycle's results into each account, then redraw and check alerts.
+    fn apply_fetch_results(&self, reports: Vec<FetchReport>) {
+        let mut state = self.ivars().state.borrow_mut();
+        let now = Instant::now();
+        let mut logs: Vec<String> = Vec::new();
+
+        // Record which accounts have a login first: that decides which accounts are
+        // shown, and so whether this cycle's log lines need account names.
+        let mut updates = Vec::new();
+        for report in reports {
+            // The account may have been removed while the fetch was in flight.
+            let Some(acct) = state
+                .accounts
+                .iter_mut()
+                .find(|a| a.id.service == report.service)
+            else {
+                continue;
+            };
             let had_credentials = acct.has_credentials;
-            acct.has_credentials = credentials.is_some();
-
-            let fingerprint = credentials.as_ref().map(creds_fingerprint);
-            let keychain_changed = fingerprint.is_some()
-                && acct.cached_creds_fingerprint.as_ref() != fingerprint.as_ref();
+            acct.has_credentials = report.fingerprint.is_some();
+            let keychain_changed =
+                report.fingerprint.is_some() && acct.cached_creds_fingerprint != report.fingerprint;
             if keychain_changed {
                 // A new login may be a different account, or the first one in a
                 // folder added before it had a login.
                 acct.id.refresh_label();
             }
+            if keychain_changed || report.fingerprint.is_none() {
+                acct.cached_token = None;
+                acct.cached_token_expires = None;
+                acct.cached_creds_fingerprint = report.fingerprint;
+            }
+            updates.push((
+                report.service,
+                had_credentials,
+                keychain_changed,
+                report.outcome,
+            ));
+        }
+        let multiple = shows_account_names(&state.accounts);
+
+        for (service, had_credentials, keychain_changed, outcome) in updates {
+            let Some(acct) = state.accounts.iter_mut().find(|a| a.id.service == service) else {
+                continue;
+            };
             let tag = account_tag(multiple, &acct.id.label);
             if keychain_changed {
                 logs.push(format!(
@@ -1299,94 +1398,23 @@ impl AppDelegate {
                     timestamp(),
                     tag
                 ));
-                acct.cached_token = None;
-                acct.cached_token_expires = None;
-                acct.cached_creds_fingerprint = fingerprint;
             }
-
-            let token_expired = keychain_changed
-                || match acct.cached_token_expires {
-                    Some(expires) => now >= expires,
-                    None => acct.cached_token.is_none(),
-                };
-            let cached_token = acct.cached_token.clone();
-            if token_expired {
-                acct.cached_token = None;
-                acct.cached_token_expires = None;
-            }
-
-            // Nothing to fetch with. Log only when the login disappears, not on every
-            // poll: a logged-out default account stays hidden and would spam the log.
-            if token_expired && credentials.is_none() {
-                acct.errored = true;
-                if had_credentials {
-                    logs.push(format!(
-                        "{} [ERROR] {}No credentials found in Keychain entry \"{}\"",
-                        timestamp(),
-                        tag,
-                        acct.id.service
-                    ));
-                }
-                continue;
-            }
-
-            jobs.push(FetchJob {
-                service: acct.id.service.clone(),
-                credentials,
-                cached_token,
-                token_expired,
-            });
-        }
-
-        if jobs.is_empty() {
-            for line in logs {
-                state.push_log(line);
-            }
-            drop(state);
-            // Credential state may have changed which accounts are shown.
-            self.refresh_icon_for_state();
-            self.rebuild_menu();
-            return;
-        }
-        state.push_log(format!("{} Fetching usage data...", timestamp()));
-        for line in logs {
-            state.push_log(line);
-        }
-        drop(state);
-
-        self.ivars().fetch_in_progress.set(true);
-        let handle = MainThreadHandle::new(self);
-        std::thread::spawn(move || {
-            // --- Background thread: all network I/O happens here ---
-            let results: Vec<(String, FetchOutcome)> = jobs
-                .into_iter()
-                .map(|job| (job.service.clone(), run_fetch_job(job)))
-                .collect();
-
-            // --- Dispatch back to main thread for UI updates ---
-            dispatch_main(move || {
-                // SAFETY: dispatch_main runs on the main thread; AppDelegate is process-lived.
-                let app = unsafe { handle.get() };
-                app.apply_fetch_results(results);
-            });
-        });
-    }
-
-    /// Fold a fetch cycle's results into each account, then redraw and check alerts.
-    fn apply_fetch_results(&self, results: Vec<(String, FetchOutcome)>) {
-        let mut state = self.ivars().state.borrow_mut();
-        let now = Instant::now();
-        let mut logs: Vec<String> = Vec::new();
-        let multiple = shows_account_names(&state.accounts);
-
-        for (service, outcome) in results {
-            // The account may have been removed while the fetch was in flight.
-            let Some(acct) = state.accounts.iter_mut().find(|a| a.id.service == service) else {
-                continue;
-            };
-            let tag = account_tag(multiple, &acct.id.label);
 
             let result = match outcome {
+                FetchOutcome::NoCredentials => {
+                    acct.errored = true;
+                    // Log only when the login disappears, not on every poll: a
+                    // logged-out default account stays hidden and would spam the log.
+                    if had_credentials {
+                        logs.push(format!(
+                            "{} [ERROR] {}No credentials found in Keychain entry \"{}\"",
+                            timestamp(),
+                            tag,
+                            acct.id.service
+                        ));
+                    }
+                    continue;
+                }
                 FetchOutcome::NoToken => {
                     acct.errored = true;
                     logs.push(format!("{} [ERROR] {}No access token", timestamp(), tag));
@@ -2396,6 +2424,84 @@ mod tests {
 
         let both = vec![account(None), account(Some("/x/.claude-work"))];
         assert!(shows_account_names(&both));
+    }
+
+    fn token(t: &str) -> Option<api::TokenResult> {
+        Some(api::TokenResult {
+            access_token: t.to_string(),
+            expires_in_secs: Some(3600),
+        })
+    }
+
+    /// Run `fetch_outcome` and report which token was used and whether it's new.
+    fn outcome_token(
+        cached: Option<&str>,
+        cached_fp: Option<&str>,
+        logged_in: bool,
+        fp: Option<&str>,
+    ) -> Option<(String, bool)> {
+        let creds = serde_json::json!({});
+        let used = std::cell::RefCell::new(String::new());
+        let outcome = fetch_outcome(
+            cached.map(String::from),
+            cached_fp,
+            logged_in.then_some(&creds),
+            fp,
+            |_| token("fresh"),
+            |t| {
+                *used.borrow_mut() = t.to_string();
+                FetchResult::AuthError
+            },
+        );
+        match outcome {
+            FetchOutcome::Fetched { new_token, .. } => {
+                Some((used.into_inner(), new_token.is_some()))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_fetch_outcome_token_choice() {
+        // Same Keychain entry: reuse the cached token.
+        assert_eq!(
+            outcome_token(Some("cached"), Some("a"), true, Some("a")),
+            Some(("cached".into(), false))
+        );
+        // Keychain entry changed: get a new token.
+        assert_eq!(
+            outcome_token(Some("cached"), Some("a"), true, Some("b")),
+            Some(("fresh".into(), true))
+        );
+        // No (unexpired) cached token: get a new one.
+        assert_eq!(
+            outcome_token(None, Some("a"), true, Some("a")),
+            Some(("fresh".into(), true))
+        );
+        // Logged out: fetch nothing, even with a valid cached token.
+        assert!(matches!(
+            fetch_outcome(
+                Some("cached".into()),
+                Some("a"),
+                None,
+                None,
+                |_| token("fresh"),
+                |_| panic!("must not fetch"),
+            ),
+            FetchOutcome::NoCredentials
+        ));
+        // Logged in but no token obtainable.
+        assert!(matches!(
+            fetch_outcome(
+                None,
+                None,
+                Some(&serde_json::json!({})),
+                Some("a"),
+                |_| None,
+                |_| panic!("must not fetch"),
+            ),
+            FetchOutcome::NoToken
+        ));
     }
 
     #[test]
