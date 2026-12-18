@@ -1423,11 +1423,11 @@ impl AppDelegate {
                 FetchOutcome::Fetched { new_token, result } => {
                     if let Some((token, expires_in)) = new_token {
                         acct.cached_token = Some(token);
-                        if let Some(secs) = expires_in {
-                            let buffer = secs.saturating_sub(60);
-                            acct.cached_token_expires =
-                                Some(now + std::time::Duration::from_secs(buffer));
-                        }
+                        // An unknown lifetime clears any old expiry, so the token
+                        // isn't treated as already expired on every poll.
+                        acct.cached_token_expires = expires_in.map(|secs| {
+                            now + std::time::Duration::from_secs(secs.saturating_sub(60))
+                        });
                     }
                     result
                 }
